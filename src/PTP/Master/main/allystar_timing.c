@@ -79,6 +79,8 @@
 #include "esp_timer.h"      /* esp_timer_get_time(): microsecond-resolution clock */
 
 #include "allystar_timing.h"
+#include "gnss_restart.h"
+#include <stdatomic.h>
 
 static const char *TAG = "ALLYSTAR_TIMING";  /* prefixes every log line from this file */
 
@@ -238,6 +240,35 @@ static SemaphoreHandle_t   uart_tx_mutex  = NULL;
 static StreamBufferHandle_t timing_stream = NULL;
 static allystar_timing_error_cb_t app_error_cb = NULL;
 static TaskHandle_t        timing_task_handle = NULL;
+static _Atomic bool restart_requested;
+static _Atomic uint32_t last_config_s;
+static _Atomic uint32_t last_nmea_s;
+static gnss_restart_monitor_t restart_monitor; /* GNSS RX task only. */
+static portMUX_TYPE survey_status_lock = portMUX_INITIALIZER_UNLOCKED;
+static allystar_antenna_status_t antenna_status;
+allystar_antenna_status_t allystar_timing_antenna_status(void)
+{
+    portENTER_CRITICAL(&survey_status_lock);
+    allystar_antenna_status_t copy = antenna_status;
+    portEXIT_CRITICAL(&survey_status_lock);
+    return copy;
+}
+static allystar_survey_status_t survey_status = {.hacc_mm = UINT32_MAX};
+
+allystar_survey_status_t allystar_timing_survey_status(void)
+{
+    portENTER_CRITICAL(&survey_status_lock);
+    allystar_survey_status_t copy = survey_status;
+    portEXIT_CRITICAL(&survey_status_lock);
+    return copy;
+}
+
+static void survey_set_phase(allystar_survey_phase_t phase)
+{
+    portENTER_CRITICAL(&survey_status_lock);
+    survey_status.phase = phase;
+    portEXIT_CRITICAL(&survey_status_lock);
+}
 
 /* Updated by the RX parser when an ACK/NAK is seen. Read by the synchronous
  * send-with-ack helper. Group/Sub of the acknowledged message live in
@@ -392,6 +423,11 @@ static void parser_dispatch_frame(void)
                       | ((uint32_t)parser.payload[23] << 24);
         last_posllh_hacc_mm = hacc;
         last_posllh_valid   = true;
+        int64_t now_us = esp_timer_get_time();
+        portENTER_CRITICAL(&survey_status_lock);
+        survey_status.hacc_mm = hacc;
+        survey_status.accuracy_us = now_us;
+        portEXIT_CRITICAL(&survey_status_lock);
     }
 }
 
@@ -487,6 +523,7 @@ static void drain_stream_into_parser(uint32_t max_ms)
 static bool send_cfg_with_ack(uint8_t sub, const uint8_t *payload, uint16_t len)
 {
     for (int retry = 0; retry < MAX_COMMAND_RETRIES; retry++) {
+        if (atomic_load(&restart_requested)) return false;
         /* Drain any stale ACK that arrived before this send. */
         xSemaphoreTake(ack_sem, 0);
         last_cmd_acked = false;
@@ -571,11 +608,74 @@ void allystar_timing_feed_data(const uint8_t *buffer, size_t length)
     xStreamBufferSend(timing_stream, buffer, length, 0);
 }
 
+/* Called only for checksum-verified NMEA, including invalid navigation fixes.
+ * Observe cadence rather than GNSS signal quality, so antenna outages do not
+ * restart surveys or repeatedly resend configuration. */
+void allystar_timing_observe_nmea(const char *line, int64_t rx_us)
+{
+    if (line && strlen(line) > 7 && !memcmp(line + 3, "TXT,", 4)) {
+        portENTER_CRITICAL(&survey_status_lock);
+        antenna_status.txt_received++;
+        size_t txt_length = strcspn(line, "\r\n");
+        if (txt_length > sizeof(antenna_status.last_txt)-1) txt_length = sizeof(antenna_status.last_txt)-1;
+        for (size_t i = 0; i < txt_length; i++) {
+            unsigned char c = (unsigned char)line[i];
+            antenna_status.last_txt[i] = c >= 32 && c <= 126 && c != '"' && c != 92 ? c : '?';
+        }
+        antenna_status.last_txt[txt_length] = 0;
+        portEXIT_CRITICAL(&survey_status_lock);
+        const char *text = line + 7;
+        for (int field = 0; field < 3 && text; field++) {
+            text = strchr(text, ',');
+            if (text) text++;
+        }
+        int state = 0;
+        if (text) {
+            if (!strncmp(text, "ANT_OK", 6) && (text[6] == '*' || text[6] == ',')) state = 1;
+            else if (!strncmp(text, "ANT_OPEN", 8) && (text[8] == '*' || text[8] == ',')) state = 2;
+            else if (!strncmp(text, "ANT_SHORT", 9) && (text[9] == '*' || text[9] == ',')) state = 3;
+        }
+        if (state) {
+            portENTER_CRITICAL(&survey_status_lock);
+            antenna_status.state = state;
+            antenna_status.report_us = rx_us;
+            portEXIT_CRITICAL(&survey_status_lock);
+        }
+    }
+    uint32_t now_s = (uint32_t)(rx_us / 1000000);
+    atomic_store(&last_nmea_s, now_s);
+    if (!line || line[0] != '$' || strlen(line) < 14 || line[6] != ',' ||
+        (memcmp(line + 3, "RMC", 3) && memcmp(line + 3, "ZDA", 3))) return;
+    const char *t = line + 7;
+    for (unsigned i = 0; i < 6; ++i)
+        if (t[i] < '0' || t[i] > '9') return;
+    int h = (t[0]-'0')*10 + t[1]-'0';
+    int m = (t[2]-'0')*10 + t[3]-'0';
+    int s = (t[4]-'0')*10 + t[5]-'0';
+    if (h > 23 || m > 59 || s > 59) return;
+    int fraction = 0;
+    const char *p = t + 6;
+    if (*p == '.') {
+        ++p;
+        if (*p < '0' || *p > '9') return;
+        for (; *p >= '0' && *p <= '9'; ++p)
+            fraction |= *p - '0'; /* Only whole versus fractional matters. */
+    }
+    if (*p != ',') return;
+    bool cooldown = now_s - atomic_load(&last_config_s) >= 60;
+    if (gnss_restart_observe(&restart_monitor, h*3600 + m*60 + s,
+                            fraction, rx_us, cooldown) &&
+        !atomic_exchange(&restart_requested, true)) {
+        atomic_store(&last_config_s, now_s); /* Reserve the retry cooldown. */
+        ESP_LOGW(TAG, "GNSS restart/config loss suspected: whole-second RMC/ZDA only for >=8 s; requesting RAM reconfiguration");
+    }
+}
+
 /* ============================ Sequence task ============================== */
 /* The actual boot-time configuration sequence: a dedicated FreeRTOS task
  * (spawned by initialize_allystar_timing_service() at the bottom of this
  * file) that runs through every CFG-* step in order, waits for a 3D fix,
- * runs the survey, and then exits. Everything above this point is
+ * runs the survey, and then waits for a reconfiguration request. Everything above this point is
  * plumbing the sequence below relies on. */
 
 /* Called once the sequence is over, whether it succeeded or failed. Flips
@@ -596,7 +696,7 @@ static void cleanup_after_sequence(void)
      * preempted between check and use for longer than any chosen delay).
      * Keeping the single 2 KB, once-per-boot buffer allocated for the
      * rest of the uptime closes it by construction: a racing send lands
-     * harmlessly in a live buffer that nobody will ever read again. */
+     * harmlessly in a live buffer, drained before the next sequence. */
     initialization_sequence_done = true;
     parser_reset();
 }
@@ -607,10 +707,15 @@ static void cleanup_after_sequence(void)
  * react (e.g. show an error, fall back to a less accurate clock source). */
 static void fail_step(const char *step)
 {
+    if (atomic_load(&restart_requested)) {
+        cleanup_after_sequence();
+        return; /* Superseded sequence, not a configuration failure. */
+    }
     ESP_LOGE(TAG, "Step failed: %s", step);
     g_timing_error_step = step;
     g_timing_config_ok  = false;
     cleanup_after_sequence();
+    survey_set_phase(ALLYSTAR_SURVEY_ERROR);
     if (app_error_cb) app_error_cb(step);
 }
 
@@ -625,8 +730,9 @@ static void fail_step(const char *step)
  * Requiring several consecutive good fixes (not just one) filters out a
  * fix that flickers briefly - e.g. from a bad satellite geometry moment -
  * before we commit to trusting the receiver's timing. */
-static void wait_for_3d_fix(void)
+static bool wait_for_3d_fix(void)
 {
+    survey_set_phase(ALLYSTAR_SURVEY_WAIT_FIX);
     ESP_LOGI(TAG, "Waiting for stable 3D fix (no timeout — survey starts "
                   "whenever the fix arrives)...");
     char line[128];
@@ -636,6 +742,7 @@ static void wait_for_3d_fix(void)
     int64_t last_note_us = t0_us;
 
     for (;;) {
+        if (atomic_load(&restart_requested)) return false;
         uint8_t b;
         size_t n = xStreamBufferReceive(timing_stream, &b, 1,
                                         pdMS_TO_TICKS(100));
@@ -665,7 +772,7 @@ static void wait_for_3d_fix(void)
                     if (stable >= FIX_STABLE_COUNT) {
                         ESP_LOGI(TAG, "3D fix stable after %lld s",
                                  (long long)((now_us - t0_us) / 1000000LL));
-                        return;
+                        return true;
                     }
                 } else if (strstr(line, "GGA")) {
                     stable = 0;
@@ -706,10 +813,17 @@ static bool run_survey(void)
              (unsigned)SURVEY_MAX_SECONDS, (unsigned)SURVEY_HACC_TARGET_MM);
 
     int64_t t0 = esp_timer_get_time();
+    portENTER_CRITICAL(&survey_status_lock);
+    survey_status.phase = ALLYSTAR_SURVEY_MONITORING;
+    survey_status.started_us = t0;
+    survey_status.hacc_mm = UINT32_MAX;
+    survey_status.accuracy_us = 0;
+    portEXIT_CRITICAL(&survey_status_lock);
     uint32_t last_log = 0;
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(SURVEY_POLL_PERIOD_MS));
+        if (atomic_load(&restart_requested)) return false;
 
         /* Drain whatever NMEA/binary arrived while we slept. */
         drain_stream_into_parser(50);
@@ -729,6 +843,10 @@ static bool run_survey(void)
                            last_posllh_valid &&
                            (last_posllh_hacc_mm <= SURVEY_HACC_TARGET_MM);
         if (time_up || good_enough) {
+            portENTER_CRITICAL(&survey_status_lock);
+            survey_status.finished_us = esp_timer_get_time();
+            portEXIT_CRITICAL(&survey_status_lock);
+            survey_set_phase(ALLYSTAR_SURVEY_MONITOR_COMPLETE);
             ESP_LOGI(TAG, "Survey done: elapsed %u s, hAcc=%u mm (%s)",
                      (unsigned)elapsed_s,
                      (unsigned)last_posllh_hacc_mm,
@@ -738,11 +856,7 @@ static bool run_survey(void)
     }
 }
 
-/* The FreeRTOS task function itself: runs top to bottom exactly once per
- * boot, sending each CFG-* command in turn (bailing out via fail_step()
- * and vTaskDelete(NULL) - FreeRTOS's "this task is done, clean me up" call
- * - the moment anything fails), then waiting for a fix and running the
- * survey, before marking the whole sequence successful. */
+/* One configuration attempt, owned by the persistent service task. */
 static void allystar_timing_sequence_task(void *pv)
 {
     (void)pv;   /* unused FreeRTOS task parameter */
@@ -760,17 +874,27 @@ static void allystar_timing_sequence_task(void *pv)
             0x00, 0x00, 0x00, 0x00
         };
         if (!send_cfg_with_ack(0x42, rate_5hz, sizeof(rate_5hz))) {
-            fail_step("CFG-NMEA-RATE-5HZ"); vTaskDelete(NULL); return;
+            fail_step("CFG-NMEA-RATE-5HZ"); return;
         }
         /* Enable both time-bearing messages at the navigation update rate. */
         const uint8_t ids[] = {0x05, 0x07}; /* RMC, ZDA */
         for (unsigned i = 0; i < sizeof(ids); ++i) {
             const uint8_t msg[3] = {0xF0, ids[i], 0x01};
             if (!send_cfg_with_ack(0x01, msg, sizeof(msg))) {
-                fail_step("CFG-MSG-TIME-5HZ"); vTaskDelete(NULL); return;
+                fail_step("CFG-MSG-TIME-5HZ"); return;
             }
         }
         ESP_LOGI(TAG, "5 Hz rate ACKed; RMC/ZDA enabled; awaiting mid-second PPS labels");
+    }
+
+/* Antenna diagnostics are optional; a missing ACK must not stop timing setup. */
+    {
+        const uint8_t msg[3] = {0xF0, 0x20, 0x01};
+        bool enabled = send_cfg_with_ack(0x01, msg, sizeof(msg));
+        portENTER_CRITICAL(&survey_status_lock);
+        antenna_status.txt_config = enabled ? 1 : -1;
+        portEXIT_CRITICAL(&survey_status_lock);
+        if (!enabled) ESP_LOGW(TAG, "Could not enable antenna TXT reports; antenna status may be unavailable");
     }
 
 /* CFG-NAVSAT */
@@ -781,7 +905,7 @@ static void allystar_timing_sequence_task(void *pv)
         p[2] = (uint8_t)((NAVSAT_ENABLE_MASK >> 16) & 0xFF);
         p[3] = (uint8_t)((NAVSAT_ENABLE_MASK >> 24) & 0xFF);
         if (!send_cfg_with_ack(CFG_NAVSAT, p, sizeof(p))) {
-            fail_step(STEP_CFG_NAVSAT); vTaskDelete(NULL); return;
+            fail_step(STEP_CFG_NAVSAT); return;
         }
         ESP_LOGI(TAG, "CFG-NAVSAT OK (mask=0x%08lX)", (unsigned long)NAVSAT_ENABLE_MASK);
     }
@@ -794,7 +918,7 @@ static void allystar_timing_sequence_task(void *pv)
         memcpy(&p[0], &trk, 4);
         memcpy(&p[4], &nav, 4);
         if (!send_cfg_with_ack(CFG_ELEV, p, sizeof(p))) {
-            fail_step(STEP_CFG_ELEV); vTaskDelete(NULL); return;
+            fail_step(STEP_CFG_ELEV); return;
         }
         ESP_LOGI(TAG, "CFG-ELEV OK (trk=%.4f rad, nav=%.4f rad)", trk, nav);
     }
@@ -807,7 +931,7 @@ static void allystar_timing_sequence_task(void *pv)
         p[2] = (uint8_t)(DOP_TDOP_RAW & 0xFF);
         p[3] = (uint8_t)((DOP_TDOP_RAW >> 8) & 0xFF);
         if (!send_cfg_with_ack(CFG_DOP, p, sizeof(p))) {
-            fail_step(STEP_CFG_DOP); vTaskDelete(NULL); return;
+            fail_step(STEP_CFG_DOP); return;
         }
         ESP_LOGI(TAG, "CFG-DOP OK (pDOP=%d, tDOP=%d, raw)", DOP_PDOP_RAW, DOP_TDOP_RAW);
     }
@@ -818,7 +942,7 @@ static void allystar_timing_sequence_task(void *pv)
         p[0] = (uint8_t)(SPDHOLD_RAW_CMS & 0xFF);
         p[1] = (uint8_t)((SPDHOLD_RAW_CMS >> 8) & 0xFF);
         if (!send_cfg_with_ack(CFG_SPDHOLD, p, sizeof(p))) {
-            fail_step(STEP_CFG_SPDHOLD); vTaskDelete(NULL); return;
+            fail_step(STEP_CFG_SPDHOLD); return;
         }
         ESP_LOGI(TAG, "CFG-SPDHOLD OK (%d cm/s)", SPDHOLD_RAW_CMS);
     }
@@ -827,7 +951,7 @@ static void allystar_timing_sequence_task(void *pv)
     {
         int8_t v = (int8_t)CARRSMOOTH_WINDOWS;
         if (!send_cfg_with_ack(CFG_CARRSMOOTH, (uint8_t *)&v, 1)) {
-            fail_step(STEP_CFG_CARRSM); vTaskDelete(NULL); return;
+            fail_step(STEP_CFG_CARRSM); return;
         }
         ESP_LOGI(TAG, "CFG-CARRSMOOTH OK (windows=%d)", v);
     }
@@ -884,23 +1008,56 @@ static void allystar_timing_sequence_task(void *pv)
     //     p[13] = (uint8_t)PPS_GPIO;
     //     p[14] = (uint8_t)PPS_SYNC_KEEP_WHEN_UNFIXED;
     //     if (!send_cfg_with_ack(CFG_PPS, p, sizeof(p))) {
-    //         fail_step(STEP_CFG_PPS); vTaskDelete(NULL); return;
+    //         fail_step(STEP_CFG_PPS); return;
     //     }
     //     ESP_LOGI(TAG, "CFG-PPS OK");
     // }
 
     /* -------- Phase B: wait for fix (indefinitely), then run survey -------- */
 
-    wait_for_3d_fix();
+    if (!wait_for_3d_fix()) { cleanup_after_sequence(); return; }
     if (!run_survey()) {
-        fail_step(STEP_CFG_SURVEY); vTaskDelete(NULL); return;
+        fail_step(STEP_CFG_SURVEY); return;
     }
 
     ESP_LOGI(TAG, "Timing-mode configuration complete.");
     g_timing_error_step = NULL;
     g_timing_config_ok  = true;
     cleanup_after_sequence();
-    vTaskDelete(NULL);
+}
+
+/* One persistent owner of the ACK parser, stream and configuration sequence.
+ * A receiver restart can interrupt either the fix wait or an active survey.
+ * No duplicate tasks, stream deletion/reset races or concurrent UART readers. */
+static void allystar_timing_service_task(void *pv)
+{
+    for (;;) {
+        atomic_store(&last_config_s, (uint32_t)(esp_timer_get_time() / 1000000));
+        atomic_store(&restart_requested, false);
+        g_timing_config_ok = false;
+        g_timing_error_step = NULL;
+        portENTER_CRITICAL(&survey_status_lock);
+        survey_status = (allystar_survey_status_t){.phase = ALLYSTAR_SURVEY_CONFIGURING,
+                                                  .hacc_mm = UINT32_MAX};
+        portEXIT_CRITICAL(&survey_status_lock);
+        /* Drain stale bytes with the stream's normal single-reader operation;
+         * do not reset a stream that gnss_task can still be writing into. */
+        uint8_t stale[128];
+        for (unsigned n = 0; n < STREAM_BUF_BYTES / sizeof(stale); ++n)
+            if (!xStreamBufferReceive(timing_stream, stale, sizeof(stale), 0)) break;
+        parser_reset();
+        initialization_sequence_done = false;
+        ESP_LOGI(TAG, "Applying receiver RAM configuration");
+        allystar_timing_sequence_task(pv);
+        while (!atomic_load(&restart_requested)) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            uint32_t now_s = (uint32_t)(esp_timer_get_time() / 1000000);
+            if (g_timing_error_step && now_s - atomic_load(&last_config_s) >= 60 &&
+                now_s - atomic_load(&last_nmea_s) <= 3)
+                atomic_store(&restart_requested, true);
+        }
+        ESP_LOGW(TAG, "Reapplying receiver configuration and restarting survey after fix");
+    }
 }
 
 /* ============================ Public init ================================ */
@@ -924,6 +1081,6 @@ void initialize_allystar_timing_service(allystar_timing_error_cb_t cb)
 
     /* 4096-byte stack, priority 5, no task-notification handle needed by
      * the caller - the handle is only kept so we can detect re-init above. */
-    xTaskCreate(allystar_timing_sequence_task, "allystar_tcfg",
+    xTaskCreate(allystar_timing_service_task, "allystar_tcfg",
                 4096, NULL, 5, &timing_task_handle);
 }

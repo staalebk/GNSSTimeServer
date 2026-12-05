@@ -1,5 +1,101 @@
 # PPS hardware capture experiment
 
+## Additional GNSS status in the web UI
+
+The status response includes cached navigation fields from checksum-verified
+GGA/GSA messages: decimal-degree latitude/longitude, mean-sea-level altitude,
+GGA quality, GSA 2D/3D type, and PDOP/HDOP/VDOP. Missing/invalid numbers are JSON
+null; observations older than 2.5 seconds are hidden. GGA HDOP is a fallback
+when GSA is stale. Zero coordinates and negative altitude remain valid values.
+
+Reception now distinguishes satellites used, listed in view, and fresh listed
+satellites reporting positive C/N0. The last count is signal-report availability,
+not a count of independently decoded navigation messages. A table column and
+white sky-marker outline identify per-satellite GSA usage. Constellation talkers
+and GN system IDs 1-4 select separate membership sets; common GLONASS/Galileo/
+BeiDou extended PRNs are normalized within their constellation. Fragmented GSA
+reports are combined within a short reporting cycle. Ambiguous combined GSV,
+unsupported identifiers (including QZSS mapping) and stale membership show
+unknown. Signal strength is never used to infer membership in the fix.
+
+Survey progress and horizontal accuracy are copied from the existing background
+configurator and NAV-POSLLH polling; HTTP performs no hardware clock access or
+extra receiver queries. "Monitoring complete" means our monitoring loop ended,
+not a verified receiver fixed-position-mode transition. The UI labels geometry,
+position and horizontal accuracy separately from PPS timing accuracy.
+
+## Startup base-frequency refinement
+
+During startup's base-rate phase verification, the servo also measures residual
+drift using actual monotonic sample spacing. If at least two consecutive
+fixed-rate intervals agree within 150 ppb and their overall drift is at least
+100 ppb, it jumps the base to `base - measured_drift`. This uses no samples
+from intervals with a temporary phase correction. Verification can hold base
+for two intervals even if phase leaves +/-500 ns, so larger residual frequency
+errors can also be identified instead of creating an endless phase-reset loop.
+
+Each refinement is capped at +/-2000 ppb, with at most four per startup phase
+attempt and the existing +/-500000 ppb output limit and 30-second timeout.
+After a refinement, phase alignment and all three base-rate verification samples
+must pass again. PTP remains disabled throughout, saved NVS calibration is not
+overwritten, and later acquisition frequency verification is unchanged. A
+`STARTUP_PHASE: refined base ...` log reports each successfully applied change.
+The startup regression checks include both signs of residual 180/800 ppb drift,
+the recorded -164/-354/-479 ns verification sequence, and spike/reversal rejection.
+
+## GPS-only restart detection and reconfiguration
+
+The GNSS RX task monitors checksum-valid RMC/ZDA timestamps even without a fix.
+If fractional timestamps disappear for at least eight seconds while consecutive
+whole-second epochs continue, it requests receiver RAM reconfiguration. RMC and
+ZDA reporting the same UTC second count once. Normal 5 Hz traffic with no fix,
+UART silence, stalled timestamps and discontinuous UTC do not by themselves
+trigger this detector. Requests have a 60-second cooldown from the last attempt.
+This detects the observed factory-default 1 Hz cadence after a GPS-only power
+cycle; it is evidence of configuration loss, not proof of a hardware reset.
+
+One persistent configuration task owns all command/ACK processing. It can cancel
+an ongoing fix wait or survey, reapply 5 Hz navigation rate, RMC/ZDA enablement
+and the existing timing settings, then wait for a stable fix and restart survey.
+No flash-save or CFG-PPS command is sent. Failed attempts retry after 60 seconds
+only while checksum-valid NMEA is arriving. The stream buffer is retained and
+drained by its single reader between attempts; no duplicate configuration tasks
+are spawned and the PPS/PHC recovery state is left to the existing servo.
+
+Look for `GNSS restart/config loss suspected`, `Reapplying receiver configuration`
+and `5 Hz rate ACKed`. Reconfiguration cannot repair absent RF reception, and
+requires UART communication at the configured baud. `test-gnss-restart.c` covers
+normal fractional cadence, duplicate RMC/ZDA epochs, whole-second fallback,
+cooldown, midnight, stalled timestamps and cadence restoration.
+
+## Recovery after loss of GNSS
+
+UTC/PPS association now waits for the cadence gate to be calibrated before
+publishing a confirmed epoch, including initial acquisition. This avoids a
+one-second recovery followed by another holdover while cadence retrains.
+
+After a previously locked clock regains a confirmed reference, `RECOVERY_PHASE`
+uses the frozen integral-only learned frequency as its base. A separate temporary
+correction targets four-second phase recovery, capped at +/-5000 ppb with at most
+1000 ppb/s output changes. It never steps PHC time or closes PTP service. No
+recovery samples enter the PI integrator or clock-quality training, and NVS
+frequency saving is disabled during recovery. The UI shows acquiring and PTP
+advertises class 7/187 according to the estimated error, rather than class 6.
+
+Three consecutive samples within +/-500 ns with the temporary correction fully
+removed finish recovery. Only then does normal PI control resume and the existing
+30-second quality-settling period start. A missing/dirty sample, lost reference,
+MAC restart or failed command requests base-rate restoration before retrying.
+The helper aborts on spacing outside 0.5-1.5 seconds, a 300-second timeout or phase
+outside +/-1 ms; those cases stay degraded and retry rather than stepping a clock
+already serving clients. The first recovery sample is processed immediately;
+there is no frequency re-fit or absolute-time rewrite.
+
+`tools/test-recovery-slew.c` checks both signs of the observed 31 us transient,
+residual drift, rate bounds, verification reset, missing samples, timeout and
+phase guards. The cross compiler constant-evaluates these deterministic vectors
+to a successful test result at -O3; on-device recovery still needs validation.
+
 ## Short missed-PPS gaps
 
 An established PPS epoch can bridge intervals of two or three seconds (one or

@@ -116,7 +116,9 @@
 #include "pps_fit.h"
 #include "pps_gate.h"
 #include "gnss_epoch.h"
+#include "gnss_ui.h"
 #include "startup_slew.h"
+#include "recovery_slew.h"
 #include "pps_epoch.h"
 #include "clock_quality.h"
 #include "hal/timer_ll.h"
@@ -563,6 +565,7 @@ static _Atomic bool g_phc_ready = false;
 static _Atomic bool g_ptp_service_ready = false;
 /* History omits the temporary startup slew, including base-rate verification. */
 static _Atomic bool g_startup_phase_active = false;
+static _Atomic bool g_recovery_phase_active = false;
 /* Set true while emac_restart_preserve_phc() is tearing down / rebuilding the
  * MAC. servo_task must not issue esp_eth_ioctl PHC commands while this is set,
  * or it races the restart's PHC write on the other core. */
@@ -1218,6 +1221,20 @@ typedef struct {
     int16_t elevation, azimuth, cn0; /* -1 means not reported */
 } web_satellite_t;
 static web_satellite_t g_web_sats[GSV_TALKER_COUNT][GSV_MAX_SVS_PER_TALKER];
+typedef struct {
+    int64_t seen_ms;
+    uint32_t message_seconds[10];
+    uint16_t message_counts[10];
+    uint8_t visible;
+    uint8_t pending_visible;
+    int expected, next_sentence;
+    int64_t started_ms, completed_ms;
+    int count;
+    float low, average, high;
+    int16_t cn0[GSV_MAX_SVS_PER_TALKER];
+} web_gsv_band_t;
+static web_gsv_band_t g_web_bands[GSV_TALKER_COUNT][16];
+static struct { int expected, next; int64_t started_ms; } g_web_gsv_cycle[GSV_TALKER_COUNT];
 
 /* Latest receiver-reported GSV total for each talker.
  *
@@ -1231,6 +1248,11 @@ static int64_t g_gsv_view_seen_ms[GSV_TALKER_COUNT] = {0};
 
 /* Used to prevent an old GGA count remaining displayed if GGA stops. */
 static int64_t g_gga_last_update_ms = 0;
+/* Web-only observations; protected by g_gnss_sig_lock, never read in ISR. */
+static gnss_ui_navigation_t g_web_navigation;
+static uint8_t g_web_used_prns[4][32];
+static int64_t g_web_used_seen_ms[4];
+static int64_t g_web_used_cycle_ms[4];
 
 /* PPS edge-to-edge jitter tracking. Captures measured PPS interval
  * noise BEFORE the servo processes it. pps_task pushes one sample per edge;
@@ -1392,7 +1414,7 @@ static inline void avg_reset(void)
 
 static inline bool advertise_as_holdover(void)
 {
-    if (g_holdover)
+    if (g_holdover || atomic_load(&g_recovery_phase_active))
         return true;
     if (!g_settled_after_holdover)
     {
@@ -2362,9 +2384,19 @@ static bool parse_gga(const char *line)
 
     int64_t now_ms = esp_timer_get_time() / 1000;
 
+    double lat = fix_quality ? gnss_ui_coordinate(f[2], f[3], 1) : NAN;
+    double lon = fix_quality ? gnss_ui_coordinate(f[4], f[5], 0) : NAN;
+    double altitude = fix_quality && nf > 10 && !strcmp(f[10], "M") ? gnss_ui_number(f[9]) : NAN;
+    double hdop = nf > 8 ? gnss_ui_number(f[8]) : NAN;
     portENTER_CRITICAL(&g_gnss_sig_lock);
     g_gnss_sv_used = (uint8_t)used;
     g_gga_last_update_ms = now_ms;
+    g_web_navigation.latitude = lat;
+    g_web_navigation.longitude = lon;
+    g_web_navigation.altitude_m = altitude;
+    g_web_navigation.hdop_gga = hdop >= 0 ? hdop : NAN;
+    g_web_navigation.quality = fix_quality;
+    g_web_navigation.gga_ms = now_ms;
     portEXIT_CRITICAL(&g_gnss_sig_lock);
 
     return true;
@@ -2532,6 +2564,66 @@ static bool parse_gsv(const char *line)
 
     int64_t sky_now_ms = esp_timer_get_time() / 1000;
     portENTER_CRITICAL(&g_gnss_sig_lock);
+    int signal_id = gnss_ui_gsv_signal(f, nf);
+    web_gsv_band_t *band = &g_web_bands[t][signal_id];
+    band->seen_ms = sky_now_ms;
+    /* One-second buckets bound memory while keeping a rolling ~10 s count. */
+    uint32_t message_second = (uint32_t)(sky_now_ms / 1000);
+    unsigned message_slot = message_second % 10;
+    if (band->message_seconds[message_slot] != message_second) {
+        band->message_seconds[message_slot] = message_second;
+        band->message_counts[message_slot] = 0;
+    }
+    if (band->message_counts[message_slot] != UINT16_MAX) band->message_counts[message_slot]++;
+    if (sentence_number == 1) {
+        g_web_gsv_cycle[t].expected = total_sentences;
+        g_web_gsv_cycle[t].next = 1;
+        g_web_gsv_cycle[t].started_ms = sky_now_ms;
+        for (int id = 0; id < 16; id++) g_web_bands[t][id].next_sentence = 0;
+    }
+    if (g_web_gsv_cycle[t].next == sentence_number && g_web_gsv_cycle[t].expected == total_sentences &&
+        sky_now_ms - g_web_gsv_cycle[t].started_ms <= 2500) {
+        if (!band->next_sentence) {
+            for (int i = 0; i < GSV_MAX_SVS_PER_TALKER; i++) band->cn0[i] = -1;
+            band->next_sentence = 1;
+            band->pending_visible = satellites_in_view;
+        }
+        for (int k = 0; k < 4 && 7 + 4 * k < nf; k++) {
+            int slot = (sentence_number - 1) * 4 + k;
+            int cn = f[7 + 4*k][0] ? atoi(f[7 + 4*k]) : -1;
+            if (slot >= 0 && slot < GSV_MAX_SVS_PER_TALKER)
+                band->cn0[slot] = atoi(f[4 + 4*k]) > 0 && cn >= 0 && cn <= 99 ? cn : -1;
+        }
+        g_web_gsv_cycle[t].next++;
+        if (sentence_number == total_sentences) {
+          for (int id = 0; id < 16; id++) {
+            band = &g_web_bands[t][id];
+            if (!band->next_sentence) continue;
+            int count = 0, sum = 0, low = 100, high = 0;
+            for (int i = 0; i < GSV_MAX_SVS_PER_TALKER; i++) {
+                int cn = band->cn0[i];
+                if (cn <= 0) continue;
+                count++; sum += cn;
+                if (cn < low) low = cn;
+                if (cn > high) high = cn;
+            }
+            if (count) {
+                float alpha = !band->completed_ms || !band->count || sky_now_ms - band->completed_ms > 10000
+                    ? 1.0f : 1.0f - expf(-(sky_now_ms - band->completed_ms) / 10000.0f);
+                band->low += alpha * (low - band->low);
+                band->average += alpha * ((float)sum / count - band->average);
+                band->high += alpha * (high - band->high);
+            }
+            band->count = count;
+            band->visible = band->pending_visible;
+            band->completed_ms = sky_now_ms;
+            band->next_sentence = 0;
+          }
+          g_web_gsv_cycle[t].next = 0;
+        }
+    } else {
+        g_web_gsv_cycle[t].next = 0; /* Discard missing, duplicated or reordered parts. */
+    }
     for (int k = 0; k < 4 && 7 + 4 * k < nf; k++) {
         int base = 4 + 4 * k;
         int prn = atoi(f[base]);
@@ -2648,6 +2740,39 @@ static bool parse_gsa(const char *line)
 
     char *f[20]; /* $xxGSA has 18 fields; NMEA 4.10 appends a system ID */
     int nf = nmea_split(buf, f, 20);
+    /* Preserve per-system GSA membership separately from churn coalescing. */
+    int system_id = nf > 18 ? atoi(f[18]) : -1;
+    int system = gnss_ui_system(t, system_id);
+    int64_t ui_now_ms = esp_timer_get_time() / 1000;
+    uint8_t ui_used[32] = {0};
+    int fix_type = nf > 2 ? atoi(f[2]) : 0;
+    if (system >= 0 && fix_type >= 2 && fix_type <= 3) {
+        for (int i = 3; i <= 14 && i < nf; ++i) {
+            double value = gnss_ui_number(f[i]);
+            if (!isfinite(value) || value < 1 || value > 999 || value != (int)value) continue;
+            int prn = gnss_ui_prn(system, (int)value);
+            if (prn > 0) ui_used[prn / 8] |= (uint8_t)(1U << (prn % 8));
+        }
+    }
+    double pdop = nf > 15 ? gnss_ui_number(f[15]) : NAN;
+    double hdop = nf > 16 ? gnss_ui_number(f[16]) : NAN;
+    double vdop = nf > 17 ? gnss_ui_number(f[17]) : NAN;
+    portENTER_CRITICAL(&g_gnss_sig_lock);
+    g_web_navigation.fix_type = fix_type >= 1 && fix_type <= 3 ? fix_type : 0;
+    g_web_navigation.pdop = pdop >= 0 ? pdop : NAN;
+    g_web_navigation.hdop = hdop >= 0 ? hdop : NAN;
+    g_web_navigation.vdop = vdop >= 0 ? vdop : NAN;
+    g_web_navigation.gsa_ms = ui_now_ms;
+    if (system >= 0) {
+        if (!g_web_used_cycle_ms[system] || ui_now_ms - g_web_used_cycle_ms[system] >= 150 || fix_type == 1) {
+            memcpy(g_web_used_prns[system], ui_used, sizeof(ui_used));
+            g_web_used_cycle_ms[system] = ui_now_ms;
+        } else {
+            for (unsigned i = 0; i < sizeof(ui_used); ++i) g_web_used_prns[system][i] |= ui_used[i];
+        }
+        g_web_used_seen_ms[system] = ui_now_ms;
+    }
+    portEXIT_CRITICAL(&g_gnss_sig_lock);
     for (int i = 3; i <= 14 && i < nf; i++)
     {
         if (f[i][0] == 0)
@@ -3044,7 +3169,7 @@ static void pps_task(void *arg)
                 pps_epoch_label_matches(previous_label_utc, label.utc, elapsed_slots, elapsed_us);
             /* Once confirmed, also require hardware continuity when a fresh
              * label arrives. A mismatch must never be concealed by coasting. */
-            if (epoch_confirmed && !cadence_slots) label_confirmed = false;
+            if (!cadence.calibrated || (epoch_confirmed && !cadence_slots)) label_confirmed = false;
             bool coast = epoch_confirmed && cadence_slots && gnss_valid && diag.valid &&
                 !label.rx_us && coast_seconds + cadence_slots <= PPS_LABEL_MAX_COAST_SECONDS;
             bool was_coasting = coast_seconds != 0;
@@ -3191,8 +3316,9 @@ static void servo_task(void *arg)
     static bool startup_seed_fit_attempted; /* One short attempt per boot. */
     static bool startup_seed_validated;
     static bool startup_short_verify_disabled;
-    uint32_t pps_edges_at_holdover_entry = 0;
-    int64_t lock_start_at_holdover_entry = 0; /* preserve lock duration across sentence-only outages */
+    static recovery_slew_t recovery;
+    static bool recovery_pending;
+    static bool recovery_restore_pending;
 
 #define SERVO_INTEGRAL_LIMIT 2000000000.0
 
@@ -3228,16 +3354,17 @@ static void servo_task(void *arg)
             fit_good_windows = 0;
             if (startup_seed_validated) startup_short_verify_disabled = true;
         }
-        if (g_holdover || state != SERVO_LOCKED || !sample_clean) {
+        if (g_holdover || atomic_load(&g_recovery_phase_active) || state != SERVO_LOCKED || !sample_clean) {
             cq_gap(&g_clock_quality);
             atomic_store(&g_quality_variance, 0xffff);
         }
-        if ((g_holdover || state != SERVO_LOCKED) && quality_last_good_us) {
+        if ((g_holdover || atomic_load(&g_recovery_phase_active) || state != SERVO_LOCKED) && quality_last_good_us) {
             double age = (esp_timer_get_time() - quality_last_good_us) / 1e6;
             double error = cq_error_ns(&g_clock_quality, age);
             atomic_store(&g_quality_error_ns, (uint32_t)fmin(error, 4294967295.0));
         }
-        bool save_eligible = FREQUENCY_PERSIST_WRITES_ENABLED && state == SERVO_LOCKED && !g_holdover && llabs(g_last_offset) < 5000;
+        bool save_eligible = FREQUENCY_PERSIST_WRITES_ENABLED && state == SERVO_LOCKED && !g_holdover &&
+                             !atomic_load(&g_recovery_phase_active) && llabs(g_last_offset) < 5000;
         if (atomic_exchange(&g_frequency_save_eligible, save_eligible) && !save_eligible)
             atomic_fetch_add(&g_frequency_save_epoch, 1);
         if (g_holdover && !prev_holdover)
@@ -3257,130 +3384,22 @@ static void servo_task(void *arg)
                 ESP_LOGW("SERVO", "GNSS not yet acquired — ACQUIRING (no holdover before first fix)");
                 led_set_state(LED_STATE_ACQUIRING);
             }
-            lock_start_at_holdover_entry = g_lock_start_ms; /* stash for possible restore */
             g_lock_start_ms = 0;
 
             g_settled_after_holdover = false;
             g_lock_acquired_ms = 0;
-            pps_edges_at_holdover_entry = g_pps_edge_count;
+            if (state == SERVO_LOCKED) {
+                recovery_pending = true;
+                atomic_store(&g_recovery_phase_active, true);
+            }
         }
 
-        if (!g_holdover && prev_holdover)
-        {
-            bool pps_was_alive = (g_pps_edge_count != pps_edges_at_holdover_entry);
-
-            if (pps_was_alive)
-            {
-                /* Sentence-only outage. The integrator and g_freq_ppb hold the
-                 * learned crystal-drift correction (~46M ns·s on this hardware)
-                 * — that's why the previous hour stayed locked. PRESERVE them;
-                 * the crystal's frequency did not change while sentences were
-                 * missing, only the sentence stream paused.
-                 *
-                 * BUT the phase baseline is now stale. During holdover,
-                 * pps_task advanced g_gnss_pps_ns by a blind +1e9 per PPS edge
-                 * while the PHC free-ran (frozen integrator, no correction
-                 * applied). Over a multi-minute / multi-hour outage these
-                 * diverge by tens of ms. On the first GNSS sentence after
-                 * recovery, pps_task re-snaps g_gnss_pps_ns to true GNSS time
-                 * (g_gnss_pps_ns = gnss_target), stepping the reference by that
-                 * accumulated divergence in a single tick. The 32-sample
-                 * averager, however, still holds the PRE-holdover baseline, so
-                 * every post-resume raw_offset lands far from the running mean
-                 * → if the step exceeds HARD_REJECT_NS, the SERVO_LOCKED reject
-                 * gate throws away every sample and the averager can never
-                 * update: a permanent stale-reference wedge (the failure that
-                 * froze Adj/Offset/I on the OLED).
-                 *
-                 * Fix: re-seat ONLY the phase working buffers (averager, D-ring,
-                 * median filter, lock-quality ring, reject streak, raw-spread
-                 * bounds) so the reject gate re-centres on the live reference.
-                 * Frequency state (g_integral, g_freq_ppb) is untouched, so the
-                 * servo resumes at the correct crystal-drift rate and walks out
-                 * the residual phase error via the slew-rate-limited output —
-                 * no PHC step, no lock drop, slaves see only a gentle
-                 * correction. Re-seating is unconditional here: it is also
-                 * correct when the reference step is below HARD_REJECT_NS (which
-                 * would otherwise be silently absorbed into the average as a
-                 * real phase error). */
-                ESP_LOGW("SERVO",
-                         "GNSS lock restored (PPS continuous) — preserving freq, "
-                         "re-seating phase averager");
-
-                avg_reset(); /* clears g_avg_* AND the paired g_d_* */
-                median_filter_reset();
-                g_last_offset = 0;
-                g_consecutive_rejects = 0;
-                memset(g_lock_qual_ring, 0, sizeof(g_lock_qual_ring));
-                g_lock_qual_idx = 0;
-                g_lock_qual_count = 0;
-                g_qual_raw_min = INT64_MAX;
-                g_qual_raw_max = INT64_MIN;
-                g_qual_raw_samples = 0;
-
-                /* PRESERVED (deliberately untouched): state, g_phc_stepped,
-                 * g_gnss_pps_valid, g_integral,
-                 * g_freq_ppb. */
-
-                if (state == SERVO_LOCKED)
-                {
-                    /* LED was set to HOLDOVER on entry; restore it now. */
-                    led_set_state(LED_STATE_LOCKED);
-
-                    /* PPS was continuous through the outage, so lock was never
-                     * truly lost — restore the original lock-start timestamp so the
-                     * displayed lock duration counts through the blip rather than
-                     * resetting. This also un-sticks screen 2's lock-duration line
-                     * (the > 0 gate) so it stops showing "(not locked)" while
-                     * screen 1 shows LOCKED.
-                     *
-                     * g_lock_acquired_ms, by contrast, is restamped to NOW (not
-                     * restored): we just re-seated the phase averager, so the
-                     * POST_HOLDOVER_SETTLE_MS window for advertise_as_holdover()
-                     * should re-arm from this moment, not from the original lock. */
-                    g_lock_start_ms = (lock_start_at_holdover_entry > 0)
-                                          ? lock_start_at_holdover_entry
-                                          : esp_timer_get_time() / 1000;
-                    g_lock_acquired_ms = esp_timer_get_time() / 1000;
-                }
-                else
-                {
-                    /* Holdover began before this cycle ever reached LOCKED —
-                     * e.g. the fix flapped right after the COARSE STEP (an
-                     * invalid fix flags holdover immediately). There is no
-                     * lock to restore, and claiming LOCKED here made the LED
-                     * lie for the remainder of the acquisition. */
-                    led_set_state(LED_STATE_ACQUIRING);
-                }
-            }
-            else
-            {
-                /* True PPS outage (USB power cycle, PPS wire break, receiver
-                 * power loss). g_gnss_pps_ns and PHC are no longer related to
-                 * GNSS time — full re-acquire from scratch. */
-                ESP_LOGW("SERVO",
-                         "GNSS lock restored (PPS was lost) — re-acquiring from scratch");
-                state = SERVO_UNLOCKED;
-                /* PPS task owns the confirmed epoch. Do not invalidate its
-                 * fresh label here; only reset PHC acquisition state. */
-                taskENTER_CRITICAL(&g_servo_spinlock);
-                g_phc_stepped = false;
-                taskEXIT_CRITICAL(&g_servo_spinlock);
-                g_integral = 0;
-                g_freq_ppb = 0;
-                median_filter_reset();
-                avg_reset();
-                g_last_offset = 0;
-
-                /* Only the true-outage path resets lock tracking + LED. */
-                g_lock_start_ms = esp_timer_get_time() / 1000;
-                memset(g_lock_qual_ring, 0, sizeof(g_lock_qual_ring));
-                g_lock_qual_idx = 0;
-                g_lock_qual_count = 0;
-                led_set_state(LED_STATE_ACQUIRING);
-                g_lock_acquired_ms = 0;
-                g_settled_after_holdover = false;
-            }
+        if (!g_holdover && prev_holdover) {
+            if (state == SERVO_LOCKED) {
+                recovery_pending = true;
+                atomic_store(&g_recovery_phase_active, true);
+                ESP_LOGI("RECOVERY_PHASE", "reference restored with calibrated cadence; phase recovery pending");
+            } else led_set_state(LED_STATE_ACQUIRING);
         }
 
         prev_holdover = g_holdover;
@@ -3406,6 +3425,76 @@ static void servo_task(void *arg)
                          (long)base);
             }
             continue;
+        }
+
+        /* An interrupted online slew must restore the learned base before
+         * waiting for a new reference. Never leave its temporary rate running. */
+        if (recovery.active && (g_holdover || (new_pps && !sample_clean) ||
+            atomic_load(&g_emac_restarting) ||
+            esp_timer_get_time() - recovery.last_us > 1500000LL))
+            recovery_restore_pending = true;
+        if (recovery_restore_pending) {
+            int32_t base = recovery.base;
+            if (servo_phc_ioctl(ETH_MAC_ESP_CMD_ADJ_PTP_TIME, &base)) {
+                atomic_store(&g_freq_ppb_hw, base);
+                g_freq_ppb = base;
+                recovery.active = false;
+                recovery_restore_pending = false;
+                recovery_pending = true;
+                ESP_LOGW("RECOVERY_PHASE", "interrupted; base=%ld ppb restored, awaiting clean reference",
+                         (long)base);
+            }
+            continue;
+        }
+        if (state == SERVO_LOCKED && !g_holdover && new_pps && sample_clean &&
+            (recovery_pending || recovery.active)) {
+            int64_t phase = (int64_t)pps - (int64_t)gnss_pps_snap;
+            if (!recovery.active) {
+                int32_t base = (int32_t)(-SERVO_KI_SLOW * g_integral);
+                recovery_slew_begin(&recovery, base, atomic_load(&g_freq_ppb_hw), sample_us - 1000000);
+                recovery_pending = false;
+                avg_reset();
+                median_filter_reset();
+                g_consecutive_rejects = 0;
+                memset(g_lock_qual_ring, 0, sizeof(g_lock_qual_ring));
+                g_lock_qual_idx = g_lock_qual_count = 0;
+                g_qual_raw_min = INT64_MAX;
+                g_qual_raw_max = INT64_MIN;
+                g_qual_raw_samples = 0;
+                led_set_state(LED_STATE_ACQUIRING);
+                ESP_LOGI("RECOVERY_PHASE", "begin phase=%lld ns learned_base=%ld ppb; PI frozen, PTP remains enabled",
+                         (long long)phase, (long)base);
+            }
+            recovery_slew_t next = recovery;
+            int32_t command;
+            recovery_result_t result = recovery_slew_step(&next, phase, sample_us, &command);
+            if (result == RECOVERY_ABORT ||
+                !servo_phc_ioctl(ETH_MAC_ESP_CMD_ADJ_PTP_TIME, &command)) {
+                recovery_restore_pending = true;
+                continue;
+            }
+            recovery = next;
+            g_freq_ppb = command;
+            atomic_store(&g_freq_ppb_hw, command);
+            g_last_offset = phase;
+            /* Recovery observations do not train frequency/holdover statistics.
+             * Still advertise at least the measured residual phase allowance. */
+            uint32_t allowance = (uint32_t)fmin(fmax(5000.0, fabs((double)phase)), 4294967294.0);
+            if (allowance > atomic_load(&g_quality_error_ns))
+                atomic_store(&g_quality_error_ns, allowance);
+            ESP_LOGI("RECOVERY_PHASE", "phase=%lld ns base=%ld extra=%ld applied=%ld ppb verify=%u/3",
+                     (long long)phase, (long)next.base, (long)next.extra, (long)command, next.good);
+            if (result == RECOVERY_DONE) {
+                avg_reset();
+                median_filter_reset();
+                atomic_store(&g_recovery_phase_active, false);
+                g_lock_acquired_ms = esp_timer_get_time() / 1000;
+                g_lock_start_ms = g_lock_acquired_ms;
+                g_settled_after_holdover = false;
+                led_set_state(LED_STATE_LOCKED);
+                ESP_LOGI("RECOVERY_PHASE", "complete at base rate; PI resumes, 30 s quality settling starts");
+            }
+            continue; /* No recovery samples enter the normal PI integrator. */
         }
 
         if (g_holdover || !new_pps)
@@ -3514,6 +3603,9 @@ static void servo_task(void *arg)
                     startup_restore_pending = true;
                     continue;
                 }
+                if (next.base_ppb != startup_slew.base_ppb)
+                    ESP_LOGI("STARTUP_PHASE", "refined base %ld -> %ld ppb from fixed-rate phase drift; attempt=%u/4; PTP disabled",
+                             (long)startup_slew.base_ppb, (long)next.base_ppb, next.refinements);
                 startup_slew = next;
                 g_freq_ppb = command;
                 atomic_store(&g_freq_ppb_hw, command);
@@ -4103,6 +4195,8 @@ static void gnss_task(void *arg)
         {
             uint8_t c = chunk[ci];
 
+            /* Resynchronize NMEA after binary replies; still verify checksums. */
+            if (c == 36) idx = 0;
             // NMEA line termination
             if (c == '\n')
             {
@@ -4116,6 +4210,7 @@ static void gnss_task(void *arg)
                 bool time_parsed = false;
                 if (checksum_ok)
                 {
+                    allystar_timing_observe_nmea(line, chunk_rx_us);
                     if (strstr(line, "ZDA"))
                     {
                         time_parsed = parse_zda(line, chunk_rx_us);
@@ -5199,11 +5294,11 @@ static void render_screen_main(void)
      * POST_HOLDOVER_SETTLE_MS window after the phase reference was last
      * re-seated, which is exactly the window where PTP still advertises
      * holdover while the box is operationally LOCKED. */
-    bool settling = false;
+    bool settling = atomic_load(&g_recovery_phase_active);
     if (!g_holdover && !g_settled_after_holdover && g_lock_acquired_ms != 0)
     {
         int64_t now_ms = esp_timer_get_time() / 1000;
-        settling = (now_ms - g_lock_acquired_ms) < POST_HOLDOVER_SETTLE_MS;
+        settling |= (now_ms - g_lock_acquired_ms) < POST_HOLDOVER_SETTLE_MS;
     }
 
     char buf[32];
@@ -5313,7 +5408,7 @@ static void render_screen_servo(void)
     uint8_t disp_cc;
     if (!g_ever_locked)
         disp_cc = 248;
-    else if (g_holdover)
+    else if (g_holdover || atomic_load(&g_recovery_phase_active))
         disp_cc = atomic_load(&g_quality_error_ns) > CQ_HOLDOVER_SPEC_NS ? 187 : 7;
     else if (!g_settled_after_holdover &&
              (g_lock_acquired_ms == 0 ||

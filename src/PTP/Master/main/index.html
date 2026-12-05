@@ -97,6 +97,15 @@
   .row .value.warn{color:var(--warn);} .row .value.err{color:var(--err);}
   .row .value.info{color:var(--info);} .row .value.accent{color:var(--accent);}
   .row .value.purple{color:var(--purple);}
+  .gnss-details { align-self:start; }
+  .gnss-details .row { grid-template-columns:minmax(130px,1fr) minmax(0,2fr); }
+  .gnss-details .label, .gnss-details .value { min-width:0; line-height:1.5; }
+  .gnss-details .value { overflow-wrap:anywhere; }
+  .gnss-details .card-header { flex-wrap:wrap; gap:8px; }
+  @media(max-width:550px) {
+    .gnss-details .row { grid-template-columns:minmax(0,1fr); gap:4px; }
+    .gnss-details .value { text-align:left; }
+  }
   .row .value.hostname{max-width:220px;min-width:0;overflow-wrap:anywhere;line-height:1.25;}
 
   .chip { display:inline-block; padding:2px 8px; border-radius:4px;
@@ -224,6 +233,11 @@
   #sky { display:block; width:100%; max-width:400px; height:auto; margin:auto; }
   .sat-summary { font:600 24px var(--mono); margin-bottom:12px; }
   .sat-scroll { overflow:auto; max-height:300px; margin-top:14px; }
+  .signal-strength { font-weight:600; }
+  .signal-strength.signal-weak { color:var(--err); }
+  .signal-strength.signal-fair { color:var(--warn); }
+  .signal-strength.signal-good { color:var(--ok); }
+  .signal-strength.signal-none { color:var(--text-mute); }
   .reference-grid { display:grid; grid-template-columns:1fr 1fr; gap:24px; }
   @media(max-width:650px) { .reference-grid { grid-template-columns:1fr; gap:0; } .container { padding:18px 12px; } .row { gap:6px; } .row .value { overflow-wrap:anywhere; } }
 .history-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}.history-grid svg{width:100%;height:auto;display:block}.history-grid h3{font-size:13px;margin:10px 0}.history-note{font-size:11px;color:var(--muted);line-height:1.7}.history-axis{display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}@media(max-width:800px){.history-grid{grid-template-columns:1fr}}
@@ -281,11 +295,11 @@
     </div>
 
     <div class="card col-5"><div class="card-header"><h2>Satellite sky</h2><span class="badge">North up · horizon to zenith</span></div><canvas id="sky" width="400" height="400" role="img" aria-label="Satellite azimuth and elevation sky plot"></canvas><p id="skyNote" class="time-note">Waiting for satellite observations</p></div>
-    <div class="card col-7"><div class="card-header"><h2>GNSS reception</h2><span class="badge" id="satAge">Waiting</span></div><div class="sat-summary" id="satSummary">—</div><div id="constellations" class="time-note"></div><div class="sat-scroll"><table class="tasks"><thead><tr><th>System / SV</th><th>Elevation</th><th>Azimuth</th><th>C/N₀</th></tr></thead><tbody id="satBody"></tbody></table></div><p class="time-note">C/N₀ in dB-Hz. Missing observations show —. Combined reports take precedence; PRNs are unique within each receiver talker. Per-satellite fix usage is not inferred from signal strength.</p></div>
+    <div class="card col-7"><div class="card-header"><h2>GNSS reception</h2><span class="badge" id="satAge">Waiting</span></div><div class="sat-summary" id="satSummary">—</div><div id="constellations" class="time-note"></div><p class="time-note" id="antennaStatus">Antenna: waiting for receiver status</p><p class="time-note">Antenna bias status comes from Allystar TXT reports. Measured current in mA is unavailable.</p><h3>Received signal bands</h3><div class="sat-scroll"><table class="tasks"><thead><tr><th>System / band (ID)</th><th>Signal / view</th><th>C/N&#8320; min / avg / max (10 s)</th><th>Last report</th></tr></thead><tbody id="bandBody"></tbody></table></div><p class="time-note">Positive C/N&#8320; confirms signal reception. Reports expire after 10 s. Unspecified IDs cannot confirm a band. Satellite counts use complete report cycles. C/N&#8320; uses exponential smoothing with a 10 s time constant.</p><div class="sat-scroll"><table class="tasks"><thead><tr><th>System / SV</th><th>Elevation</th><th>Azimuth</th><th>C/N₀</th><th>Used in fix</th></tr></thead><tbody id="satBody"></tbody></table></div><p class="time-note">C/N₀ in dB-Hz. Missing observations show —. Combined reports take precedence; PRNs are unique within each receiver talker. Signal colors: <span class="signal-strength signal-weak">&lt;25</span>, <span class="signal-strength signal-fair">25&ndash;34</span>, <span class="signal-strength signal-good">&ge;35</span> dB-Hz. Fix usage comes from fresh GSA reports; ambiguous or missing identifiers show unknown.</p></div>
     <div class="card col-12"><div class="card-header"><h2>Time reference</h2><span class="badge">GNSS → PPS → hardware clock → PTP</span></div><div class="reference-grid"><div><div class="row"><span class="icon">·</span><span class="label">GNSS UTC date</span><span class="value" id="refDate">—</span></div><div class="row"><span class="icon">·</span><span class="label">Unix timestamp · UTC</span><span class="value" id="refEpoch">—</span></div><div class="row"><span class="icon">·</span><span class="label">TAI · configured UTC offset</span><span class="value" id="refTai">—</span></div></div><div><div class="row"><span class="icon">·</span><span class="label">Time sentence</span><span class="value" id="refSentence">—</span></div><div class="row"><span class="icon">·</span><span class="label">Sentence age</span><span class="value" id="refAge">—</span></div><div class="row"><span class="icon">·</span><span class="label">PPS reference</span><span class="value" id="refPps">—</span></div></div></div></div>
     <div class="card col-12"><div class="card-header"><h2>Timing history</h2><span class="badge" id="historyState">Loading history</span></div>
       <div class="history-note">Worst status per interval: <span style="color:#50fa7b">Locked</span> &middot; <span style="color:#f1fa8c">Acquiring</span> &middot; <span style="color:#ffb86c">Holdover</span> &middot; <span style="color:#ff5577">No link</span> &middot; <span style="color:#bd93f9">Fault / unknown</span>. Gray = no data.<br>Frequency adjustment: minimum&ndash;maximum applied ppb per interval. Collected on device every second; resets on reboot. Current interval is partial.</div>
-      <div class="history-grid"><div><h3>Last 24 hours &middot; 15-minute intervals</h3><svg id="historyStatus2" viewBox="0 0 360 42" role="img" aria-label="Last 24 hours: worst status"></svg><h3>Frequency adjustment &middot; ppb</h3><svg id="historyFreq2" viewBox="0 0 360 150" role="img" aria-label="Last 24 hours: frequency range"></svg><div class="history-axis"><span>&minus;24h</span><span>Now</span></div></div><div><h3>Last 5 minutes &middot; 5-second intervals</h3><svg id="historyStatus1" viewBox="0 0 360 42" role="img" aria-label="Last 5 minutes: worst status"></svg><h3>Frequency adjustment &middot; ppb</h3><svg id="historyFreq1" viewBox="0 0 360 150" role="img" aria-label="Last 5 minutes: frequency range"></svg><div class="history-axis"><span>&minus;5m</span><span>Now</span></div></div><div><h3>Last 60 seconds &middot; 1-second intervals</h3><svg id="historyStatus0" viewBox="0 0 360 42" role="img" aria-label="Last 60 seconds: worst status"></svg><h3>Frequency adjustment &middot; ppb</h3><svg id="historyFreq0" viewBox="0 0 360 150" role="img" aria-label="Last 60 seconds: frequency range"></svg><div class="history-axis"><span>&minus;60s</span><span>Now</span></div></div></div>
+      <div class="history-grid"><div><h3>Last 24 hours &middot; 15-minute intervals</h3><svg id="historyStatus2" viewBox="0 0 360 42" role="img" aria-label="Last 24 hours: worst status"></svg><h3>Frequency adjustment &middot; ppb</h3><svg id="historyFreq2" viewBox="0 0 360 150" role="img" aria-label="Last 24 hours: frequency range"></svg><p class="time-note" id="historyFreqRange2">Range: &mdash;</p><div class="history-axis"><span>&minus;24h</span><span>Now</span></div></div><div><h3>Last 5 minutes &middot; 5-second intervals</h3><svg id="historyStatus1" viewBox="0 0 360 42" role="img" aria-label="Last 5 minutes: worst status"></svg><h3>Frequency adjustment &middot; ppb</h3><svg id="historyFreq1" viewBox="0 0 360 150" role="img" aria-label="Last 5 minutes: frequency range"></svg><p class="time-note" id="historyFreqRange1">Range: &mdash;</p><div class="history-axis"><span>&minus;5m</span><span>Now</span></div></div><div><h3>Last 60 seconds &middot; 1-second intervals</h3><svg id="historyStatus0" viewBox="0 0 360 42" role="img" aria-label="Last 60 seconds: worst status"></svg><h3>Frequency adjustment &middot; ppb</h3><svg id="historyFreq0" viewBox="0 0 360 150" role="img" aria-label="Last 60 seconds: frequency range"></svg><p class="time-note" id="historyFreqRange0">Range: &mdash;</p><div class="history-axis"><span>&minus;60s</span><span>Now</span></div></div></div>
     </div>
     <div class="card col-12"><div class="card-header"><h2>GNSS history</h2><span class="badge">Same intervals as timing history</span></div>
     <div class="history-note">Satellites: <span style="color:#8be9fd">in view</span> / <span style="color:#50fa7b">in use</span>, minimum&ndash;maximum per interval.<br>Signal C/N&#8320;: minimum&ndash;maximum band with average line, in dB-Hz (higher is stronger). Average covers fresh, positive signal reports sampled each second; unreported signals are excluded. Gaps mean no fresh data. Resets on reboot.</div>
@@ -360,6 +374,17 @@
           <span class="value info" id="v_ppsled">&mdash;</span></div>
       </div>
     </div>
+
+    <div class="card col-6 gnss-details"><div class="card-header"><h2>Navigation solution</h2><span class="badge" id="navAge">Waiting</span></div>
+      <div class="row"><span class="label">Fix type / quality</span><span class="value" id="navFix">&mdash;</span></div>
+      <div class="row"><span class="label">PDOP / HDOP / VDOP</span><span class="value" id="navDop">&mdash;</span></div>
+      <div class="row"><span class="label">Latitude / longitude</span><span class="value" id="navPosition">&mdash;</span></div>
+      <div class="row"><span class="label">Altitude &middot; mean sea level</span><span class="value" id="navAltitude">&mdash;</span></div>
+      <p class="time-note">DOP describes satellite geometry. Position and altitude are receiver estimates, not measurements of PPS timing accuracy.</p></div>
+    <div class="card col-6 gnss-details"><div class="card-header"><h2>Position survey</h2><span class="badge" id="surveyState">Waiting</span></div>
+      <div class="row"><span class="label">Monitoring elapsed</span><span class="value" id="surveyElapsed">&mdash;</span></div>
+      <div class="row"><span class="label">Reported horizontal accuracy</span><span class="value" id="surveyAccuracy">&mdash;</span></div>
+      <p class="time-note" id="surveyNote">Waiting for survey status.</p></div>
 
   </div>
   </section>
@@ -557,6 +582,7 @@ function renderHistory(data) {
     const values = samples.filter(hasFrequency).flatMap(s => [s[1],s[2]]);
     let low = values.length ? Math.min(...values) : -1;
     let high = values.length ? Math.max(...values) : 1;
+    $('historyFreqRange'+r).textContent = values.length ? 'Range: ' + (high-low).toLocaleString(undefined, {maximumFractionDigits:3}) + ' ppb' : 'Range: ?';
     if (low === high) { low--; high++; }
     const y = value => 125 - (value-low)/(high-low)*105;
     let status = '', freq = '';
@@ -877,11 +903,27 @@ function renderHealth(d){
   setText("monRt", d.runtime_stats ? "run-time stats: on" : "run-time stats: OFF (cpu n/a)");
 }
 
+/* A reboot into the same image keeps the page; a different ELF reloads it.
+ * Keep the baseline through failed requests while OTA reboots the device. */
+let pageFirmware = null, firmwareReloading = false;
+function firmwareChanged(d) {
+  const id = d && d.elf_sha;
+  if (typeof id !== 'string' || !/^[0-9a-f]{64}$/i.test(id)) return false;
+  if (pageFirmware === null) pageFirmware = id;
+  if (id === pageFirmware) return false;
+  if (!firmwareReloading) {
+    firmwareReloading = true;
+    location.reload();
+  }
+  return true;
+}
 async function healthPoll(){
   try {
     const r = await fetch("/api/health", { cache:"no-store" });
     if (!r.ok) throw new Error("HTTP "+r.status);
-    renderHealth(await r.json());
+    const d = await r.json();
+    if (firmwareChanged(d)) return;
+    renderHealth(d);
   } catch (err) {
     setText("monRt", "poll failed: " + err.message);
     console.warn("health poll failed:", err);
@@ -924,6 +966,7 @@ async function poll() {
     const r = await fetch("/api/status", { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
+    if (firmwareChanged(d)) return;
     render(d, (performance.now() - requestStarted) / 2);
   } catch (err) {
     const pill = $("hdrStatus");
@@ -959,6 +1002,37 @@ function tickClock() {
   setText("clockDate", stamp.slice(0,10) + " · UTC");
 }
 setInterval(tickClock, 50);
+function signalStrengthClass(cn0) {
+  if (!Number.isFinite(cn0) || cn0 < 0) return "signal-none";
+  return cn0 < 25 ? "signal-weak" : cn0 < 35 ? "signal-fair" : "signal-good";
+}
+
+function renderNavigation(d) {
+  const n = d.navigation || {}, survey = d.survey || {};
+  const freshGga = n.gga_age_ms >= 0 && n.gga_age_ms <= 2500;
+  const freshGsa = n.gsa_age_ms >= 0 && n.gsa_age_ms <= 2500;
+  const number = (v, digits=2) => Number.isFinite(v) ? v.toFixed(digits) : "\u2014";
+  const quality = {0:"No fix",1:"Autonomous",2:"Differential",3:"Timing / PPS",4:"RTK fixed",5:"RTK float",6:"Estimated"};
+  const fixType = {1:"No fix",2:"2D",3:"3D"};
+  setText("navFix", (freshGsa ? fixType[n.fix_type] || "Unknown" : "\u2014") + " / " +
+    (freshGga ? quality[n.fix_quality] || "Code " + n.fix_quality : "\u2014"));
+  setText("navDop", number(freshGsa ? n.pdop : null) + " / " +
+    number(freshGsa || freshGga ? n.hdop : null) + " / " + number(freshGsa ? n.vdop : null));
+  const positionValid = freshGga && n.fix_quality > 0 && d.gnss_fix;
+  setText("navPosition", positionValid ? number(n.latitude,6) + "\u00b0 / " + number(n.longitude,6) + "\u00b0" : "\u2014");
+  setText("navAltitude", positionValid && Number.isFinite(n.altitude_m) ? number(n.altitude_m,2) + " m" : "\u2014");
+  setText("navAge", freshGga ? "GGA " + (n.gga_age_ms/1000).toFixed(1) + " s ago" : "No fresh GGA data");
+  setText("surveyState", survey.state || "Unavailable");
+  const elapsed = Number.isFinite(survey.elapsed_s) ? Math.max(0,survey.elapsed_s) : null;
+  setText("surveyElapsed", elapsed === null ? "\u2014" : Math.floor(elapsed/60) + "m " + Math.floor(elapsed%60) + "s / " + Math.floor((survey.duration_s || 900)/60) + "m");
+  const freshAccuracy = survey.accuracy_age_ms >= 0 && survey.accuracy_age_ms <= 10000;
+  setText("surveyAccuracy", Number.isFinite(survey.hacc_m) && (freshAccuracy || survey.state === "Monitoring complete") ?
+    number(survey.hacc_m,3) + " m" + (freshAccuracy ? "" : " (last report)") : "\u2014");
+  setText("surveyNote", survey.state === "Monitoring complete" ?
+    "Monitoring finished; this does not independently confirm that the receiver entered fixed-position timing mode." :
+    "Survey monitoring runs alongside PTP startup. Horizontal accuracy is a receiver estimate, not PPS timing accuracy.");
+}
+
 function renderReference(d, latencyMs = 0) {
   clockAnchorMs = Number.isFinite(d.clock_utc_ms) && d.clock_utc_ms > 1577836800000
     ? d.clock_utc_ms + latencyMs : null;
@@ -973,11 +1047,27 @@ function renderReference(d, latencyMs = 0) {
   setText("refSentence", d.sentence_source || "—");
   setText("refAge", d.sentence_age_ms >= 0 ? d.sentence_age_ms + " ms" : "—");
   setText("refPps", d.pps_reference_valid && valid ? "Confirmed" : "Unconfirmed / stale");
+  renderNavigation(d);
+  const antenna = d.antenna;
+  const antennaKnown = antenna && antenna.age_ms >= 0 && antenna.state !== 'Unknown';
+  setText('antennaStatus', antennaKnown ? 'Antenna: ' + antenna.state + ' ? last report ' + (antenna.age_ms/1000).toFixed(1) + ' s ago' + (antenna.age_ms > 10000 ? ' (stale)' : '') : 'Antenna: no status reported');
+  $('antennaStatus').style.color = antennaKnown && antenna.age_ms <= 10000 ? (antenna.state === 'OK' ? 'var(--ok)' : 'var(--err)') : 'var(--muted)';
+  const bandNames = {GPS:{1:'L1 C/A',5:'L2 CM',6:'L2 CL',7:'L5 I',8:'L5 Q'},GLONASS:{1:'G1',3:'G2'},Galileo:{1:'E5a',2:'E5b',3:'E5 a+b',4:'E6 A',5:'E6 B/C',6:'E1 A',7:'E1 B/C'},BeiDou:{1:'B1I',2:'B1Q',3:'B1C',4:'B1A',5:'B2a',6:'B2b',7:'B2 a+b',8:'B3I',9:'B3Q',10:'B3A',11:'B2I',12:'B2Q'}};
+  const bandBody = $("bandBody"); bandBody.replaceChildren();
+  (Array.isArray(d.gsv_bands) ? d.gsv_bands : []).forEach(b => {
+    const cycleAge = b.cycle_age_ms ?? b.age_ms;
+    const live = cycleAge >= 0 && cycleAge <= 10000;
+    const name = b.signal_id === 0 ? 'Unspecified' : (bandNames[b.system]?.[b.signal_id] || 'Unknown');
+    const tr = document.createElement('tr');
+    [b.system + ' ' + name + ' (' + b.signal_id.toString(16).toUpperCase() + ')',live ? b.with_signal + ' / ' + b.visible : 'Stale',live && b.with_signal > 0 ? [b.cn0_min,b.cn0_avg,b.cn0_max].join(' / ') + ' dB-Hz' : '?',(b.age_ms/1000).toFixed(1) + ' s'].forEach(v => {const td=document.createElement('td');td.textContent=v;tr.appendChild(td);});
+    bandBody.appendChild(tr);
+  });
+  if (!Array.isArray(d.gsv_bands) || !d.gsv_bands.length) {const tr=document.createElement('tr'),td=document.createElement('td');td.textContent='Waiting for GSV band reports';tr.appendChild(td);bandBody.appendChild(tr);}
   let sats = Array.isArray(d.satellites) ? d.satellites : [];
   if (sats.some(s => s.system === "Combined")) sats = sats.filter(s => s.system === "Combined");
   const fresh = d.signal_age_ms >= 0 && d.signal_age_ms <= 10000;
   const usedFresh = d.used_age_ms >= 0 && d.used_age_ms <= 2500;
-  setText("satSummary", (usedFresh ? d.satellites_used : "—") + " used / " + (fresh ? d.satellites_visible : "—") + " in view");
+  setText("satSummary", (usedFresh ? d.satellites_used : "—") + " used / " + (fresh ? d.satellites_visible : "—") + " in view / " + (fresh ? sats.filter(s => s.cn0 > 0).length : "\u2014") + " with signal");
   setText("satAge", d.signal_age_ms >= 0 ? (fresh ? "Updated " : "Stale · ") + (d.signal_age_ms/1000).toFixed(1) + " s ago" : "No GSV data");
   const counts = {};
   sats.forEach(s => counts[s.system] = (counts[s.system] || 0) + 1);
@@ -985,7 +1075,11 @@ function renderReference(d, latencyMs = 0) {
   const body = $("satBody"); body.replaceChildren();
   sats.sort((a,b) => a.system.localeCompare(b.system) || a.prn-b.prn).forEach(s => {
     const tr = document.createElement("tr");
-    [s.system + " " + s.prn, s.elevation >= 0 ? s.elevation + "°" : "—", s.azimuth >= 0 ? s.azimuth + "°" : "—", s.cn0 >= 0 ? s.cn0 + " dB-Hz" : "—"].forEach(v => { const td = document.createElement("td"); td.textContent=v; tr.appendChild(td); });
+    [s.system + " " + s.prn, s.elevation >= 0 ? s.elevation + "°" : "—", s.azimuth >= 0 ? s.azimuth + "°" : "—", s.cn0 >= 0 ? s.cn0 + " dB-Hz" : "—", usedFresh && s.used === true ? "Yes" : usedFresh && s.used === false ? "No" : "Unknown"].forEach((v,i) => {
+      const td = document.createElement("td"); td.textContent=v;
+      if (i === 3) td.className = "signal-strength " + signalStrengthClass(s.cn0);
+      tr.appendChild(td);
+    });
     tr.firstChild.style.color = SAT_COLORS[s.system] || SAT_COLORS.Other;
     body.appendChild(tr);
   });
@@ -995,7 +1089,7 @@ function renderReference(d, latencyMs = 0) {
   ctx.strokeStyle="#2a3a55"; ctx.beginPath(); ctx.moveTo(35,200); ctx.lineTo(365,200); ctx.moveTo(200,35); ctx.lineTo(200,365); ctx.stroke();
   ctx.fillStyle="#8fa1bf"; [["N",200,20],["E",385,204],["S",200,390],["W",15,204]].forEach(([v,x,y])=>ctx.fillText(v,x,y));
   let plotted=0;
-  sats.forEach(s => { if(s.elevation<0 || s.azimuth<0)return; plotted++; const a=s.azimuth*Math.PI/180, r=165*(90-s.elevation)/90, x=200+r*Math.sin(a), y=200-r*Math.cos(a); ctx.fillStyle=SAT_COLORS[s.system] || SAT_COLORS.Other; ctx.beginPath(); ctx.arc(x,y,5,0,2*Math.PI); if(s.cn0>0)ctx.fill(); else ctx.stroke(); ctx.fillText(s.prn,x,y-9); });
+  sats.forEach(s => { if(s.elevation<0 || s.azimuth<0)return; plotted++; const a=s.azimuth*Math.PI/180, r=165*(90-s.elevation)/90, x=200+r*Math.sin(a), y=200-r*Math.cos(a); ctx.fillStyle=SAT_COLORS[s.system] || SAT_COLORS.Other; ctx.beginPath(); ctx.arc(x,y,5,0,2*Math.PI); if(s.cn0>0)ctx.fill(); else ctx.stroke(); if(usedFresh && s.used === true){ctx.strokeStyle="#ffffff";ctx.beginPath();ctx.arc(x,y,8,0,2*Math.PI);ctx.stroke();} ctx.fillText(s.prn,x,y-9); });
   setText("skyNote", plotted ? plotted + " satellites plotted · filled: signal reported · ring: no signal reported" : "No fresh azimuth / elevation observations");
 }
 

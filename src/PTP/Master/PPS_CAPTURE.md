@@ -24,6 +24,22 @@ extra receiver queries. "Monitoring complete" means our monitoring loop ended,
 not a verified receiver fixed-position-mode transition. The UI labels geometry,
 position and horizontal accuracy separately from PPS timing accuracy.
 
+## Local time in the dashboard
+
+UTC and receiver-local time share the existing hardware-clock timestamp and
+monotonic browser extrapolation. The bundled `@photostructure/tz-lookup` 11.8.0
+library estimates the IANA timezone from fresh, valid GNSS coordinates. The
+browser applies that zone's date and daylight-saving rules, independently of
+the viewing computer's configured timezone. Lookup is offline and position
+is never sent to an external service. Zone boundaries are approximate.
+
+The page retains its last known timezone during loss of position and labels
+it accordingly. Without a valid position it shows a waiting state; expired
+hardware-clock data blanks both clocks. The library is compressed at build
+time and served from flash at `/timezone.js`. No system timezone or PTP clock
+setting is changed. Source/version/license details are in
+`main/vendor/tz-lookup/NOTICE.md`.
+
 ## Startup base-frequency refinement
 
 During startup's base-rate phase verification, the servo also measures residual

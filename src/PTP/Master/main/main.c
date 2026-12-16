@@ -373,7 +373,7 @@ _Static_assert(PPS_CAPTURE_RESOLUTION_HZ > 0 &&
 
 /* ─── OLED (I2C SH1106 128x64) + screen-cycle button ─── */
 #ifndef OLED_ENABLED
-#define OLED_ENABLED 0 // Set to 1 when an SH1106 display is connected.
+#define OLED_ENABLED 1 // Set to 0 for headless operation.
 #endif
 
 #define PIN_SDA 7

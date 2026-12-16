@@ -130,6 +130,16 @@ static esp_err_t root_handler(httpd_req_t *req)
     return httpd_resp_send(req, STATUS_PAGE_HTML, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t timezone_script_handler(httpd_req_t *req)
+{
+    extern const uint8_t timezone_start[] asm("_binary_timezone_lookup_gzip_start");
+    extern const uint8_t timezone_end[] asm("_binary_timezone_lookup_gzip_end");
+    httpd_resp_set_type(req, "application/javascript; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400");
+    return httpd_resp_send(req, (const char *)timezone_start, timezone_end - timezone_start);
+}
+
 /* ----------------------------------------------------------------------------
  *  Small helpers used by status_handler
  * --------------------------------------------------------------------------- */
@@ -826,6 +836,10 @@ static httpd_handle_t web_server_start(void)
     };
     for (unsigned i = 0; i < sizeof(settings_routes)/sizeof(settings_routes[0]); i++)
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &settings_routes[i]));
+    static const httpd_uri_t uri_timezone = {
+        .uri = "/timezone.js", .method = HTTP_GET, .handler = timezone_script_handler
+    };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uri_timezone));
     static const httpd_uri_t uri_root = {
         .uri      = "/",
         .method   = HTTP_GET,

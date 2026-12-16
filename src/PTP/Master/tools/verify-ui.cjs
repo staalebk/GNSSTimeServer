@@ -9,6 +9,7 @@ let js=html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('" SP_STR(HEALTH_PO
 js=js.replace(/\npoll\(\);\nsetInterval\(poll, 5000\);/,'');
 let monotonicMs = 100;
 const ctx=vm.createContext({performance:{now:()=>monotonicMs},document:{getElementById:id=>{assert(nodes[id],id);return nodes[id];},createElement:element},console,setInterval:()=>1,clearInterval(){},fetch:async()=>({ok:true,json:async()=>({})})});
+vm.runInContext(fs.readFileSync('src/PTP/Master/main/vendor/tz-lookup/tz.js','utf8'),ctx);
 vm.runInContext(js,ctx);
 vm.runInContext(`renderReference({signal_age_ms:100,gsv_bands:[{system:'GPS',signal_id:8,messages:42,age_ms:100,visible:12,with_signal:9,cn0_min:25,cn0_avg:35,cn0_max:45}]})`,ctx);
 assert.equal(nodes.bandBody.firstChild.firstChild.textContent,'GPS L5 Q (8)');
@@ -136,3 +137,87 @@ assert(nodes.antennaStatus.textContent.includes('(stale)'));
 vm.runInContext("renderReference({})",ctx);
 assert.equal(nodes.antennaStatus.textContent,'Antenna: no status reported');
 console.log('PASS: antenna OK, fault, stale and unavailable states');
+
+// Both clock faces use device UTC and the receiver's position, independent of
+// the viewing computer's clock and default timezone.
+function localSample(utc, latitude=59.9139, longitude=10.7522, extra={}) {
+  const sample = {clock_utc_ms:Date.parse(utc),gnss_fix:true,
+    navigation:{latitude,longitude,gga_age_ms:100,fix_quality:1},...extra};
+  vm.runInContext(`renderReference(${JSON.stringify(sample)})`,ctx);
+}
+vm.runInContext('localTimezone = localFormatter = timezonePosition = null; timezoneError = null;',ctx);
+localSample('2026-12-16T12:34:56.123Z',null,null);
+assert.equal(nodes.clockUtc.textContent,'12:34:56.1');
+assert.equal(nodes.clockLocal.textContent,'--:--:--.-');
+assert(nodes.clockLocalDate.textContent.includes('Waiting for a valid GNSS position'));
+localSample('2026-12-16T23:30:00.123Z');
+assert.equal(nodes.clockUtc.textContent,'23:30:00.1');
+assert.equal(nodes.clockLocal.textContent,'00:30:00.1');
+assert.equal(nodes.clockLocalDate.textContent,'2026-12-17 · Europe/Oslo · UTC+01:00');
+localSample('2026-07-16T12:00:00.123Z');
+assert.equal(nodes.clockLocal.textContent,'14:00:00.1');
+assert(nodes.clockLocalDate.textContent.endsWith('UTC+02:00'));
+// DST transitions are driven by the displayed instant, without another position fix.
+localSample('2026-03-29T00:59:59.900Z');
+assert.equal(nodes.clockLocal.textContent,'01:59:59.9');
+monotonicMs += 200;
+vm.runInContext('tickClock()',ctx);
+assert.equal(nodes.clockLocal.textContent,'03:00:00.1');
+assert(nodes.clockLocalDate.textContent.endsWith('UTC+02:00'));
+localSample('2026-10-25T00:59:59.900Z');
+monotonicMs += 200;
+vm.runInContext('tickClock()',ctx);
+assert.equal(nodes.clockLocal.textContent,'02:00:00.1');
+assert(nodes.clockLocalDate.textContent.endsWith('UTC+01:00'));
+localSample('2026-12-16T02:00:00.123Z',40.7128,-74.006);
+assert.equal(nodes.clockLocal.textContent,'21:00:00.1');
+assert.equal(nodes.clockLocalDate.textContent,'2026-12-15 · America/New_York · UTC-05:00');
+localSample('2026-12-16T12:00:00.123Z',27.7172,85.324);
+assert.equal(nodes.clockLocal.textContent,'17:45:00.1');
+assert(nodes.clockLocalDate.textContent.endsWith('UTC+05:45'));
+localSample('2026-12-16T12:00:00.123Z',28.6139,77.209);
+assert.equal(nodes.clockLocal.textContent,'17:30:00.1');
+localSample('2026-12-16T12:00:00.123Z',-43.95,-176.55);
+assert.equal(nodes.clockLocal.textContent,'01:45:00.1');
+assert.equal(nodes.clockLocalDate.textContent,'2026-12-17 · Pacific/Chatham · UTC+13:45');
+localSample('2026-12-16T12:00:00.123Z',-33.8688,151.2093);
+assert.equal(nodes.clockLocal.textContent,'23:00:00.1');
+localSample('2026-07-16T12:00:00.123Z',-33.8688,151.2093);
+assert.equal(nodes.clockLocal.textContent,'22:00:00.1');
+localSample('2026-12-16T12:00:00.123Z',0,0);
+assert.equal(nodes.clockLocal.textContent,nodes.clockUtc.textContent,'zero coordinates are valid');
+assert(nodes.clockLocalDate.textContent.endsWith('UTC+00:00'));
+// Invalid, stale and no-fix observations cannot replace the last known timezone.
+localSample('2026-12-16T12:00:00.123Z');
+for (const navigation of [
+  {latitude:40.7,longitude:-74,gga_age_ms:2501,fix_quality:1},
+  {latitude:40.7,longitude:-74,gga_age_ms:100,fix_quality:0},
+  {latitude:91,longitude:10,gga_age_ms:100,fix_quality:1},
+  {latitude:60,longitude:181,gga_age_ms:100,fix_quality:1},
+  {latitude:null,longitude:10,gga_age_ms:100,fix_quality:1},
+  {latitude:40.7,longitude:-74,fix_quality:1}
+]) {
+  localSample('2026-12-16T12:00:00.123Z',0,0,{navigation});
+  assert(nodes.clockLocalDate.textContent.includes('Europe/Oslo'));
+  assert(nodes.timezoneNote.textContent.includes('last known GNSS position'));
+}
+localSample('2026-12-16T12:00:00.123Z',40.7,-74,{gnss_fix:false});
+assert(nodes.clockLocalDate.textContent.includes('Europe/Oslo'));
+monotonicMs += 15001;
+vm.runInContext('tickClock()',ctx);
+assert.equal(nodes.clockLocal.textContent,'--:--:--.-','stale device time expires both clocks');
+assert.equal(nodes.clockUtc.textContent,'--:--:--.-');
+// A missing lookup asset or unsupported IANA identifier must not stop UTC rendering.
+const lookup = ctx.tzlookup;
+ctx.tzlookup = undefined;
+localSample('2026-12-16T12:00:00.123Z',40.7,-74);
+assert.equal(nodes.clockUtc.textContent,'12:00:00.1');
+assert.equal(nodes.clockLocal.textContent,'--:--:--.-');
+assert.equal(nodes.clockLocalDate.textContent,'Timezone lookup unavailable');
+ctx.tzlookup = () => 'Unsupported/Zone';
+localSample('2026-12-16T12:00:00.123Z');
+assert.equal(nodes.clockLocalDate.textContent,'Timezone lookup unavailable');
+ctx.tzlookup = lookup;
+localSample('2026-12-16T12:00:00.123Z');
+assert.equal(nodes.clockLocal.textContent,'13:00:00.1','lookup recovers');
+console.log('PASS: GNSS timezone lookup, both DST transitions, hemispheres, fractional offsets, date rollover, invalid/stale fixes and unavailable lookup');

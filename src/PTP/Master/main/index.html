@@ -226,9 +226,12 @@
   button:focus-visible,a:focus-visible { outline:2px solid var(--accent); outline-offset:4px; }
   .time-hero { padding:14px 20px; }
   .time-hero .card-header { margin-bottom:8px; padding-bottom:8px; }
-  .clock-line { display:flex; align-items:baseline; gap:20px; flex-wrap:wrap; }
-  #clockUtc { font:700 clamp(28px,5vw,48px) var(--mono); letter-spacing:-1px; color:var(--accent); }
-  #clockDate { font:14px var(--mono); color:var(--text-dim); }
+  .clock-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px 32px; }
+  .clock-label { font:600 12px var(--sans); color:var(--text-dim); margin-bottom:4px; }
+  #clockUtc, #clockLocal { font:700 clamp(28px,4vw,48px) var(--mono); letter-spacing:-1px; color:var(--accent); }
+  #clockDate, #clockLocalDate { font:13px var(--mono); color:var(--text-dim); overflow-wrap:anywhere; }
+  #timezoneNote { margin:10px 0 0; }
+  @media(max-width:650px) { .clock-grid { grid-template-columns:1fr; } }
   .time-note { color:var(--text-dim); font-size:12px; line-height:1.7; }
   #sky { display:block; width:100%; max-width:400px; height:auto; margin:auto; }
   .sat-summary { font:600 24px var(--mono); margin-bottom:12px; }
@@ -269,7 +272,14 @@
 
   <section id="statusPanel" aria-labelledby="statusTab"><div class="grid">
 
-    <div class="card col-12 time-hero"><div class="card-header"><h2>Clock · UTC</h2><span class="badge" id="timeSource">Waiting for device</span></div><div class="clock-line"><div id="clockUtc">--:--:--.-</div><div id="clockDate">Waiting for valid device time</div></div></div>
+    <div class="card col-12 time-hero">
+      <div class="card-header"><h2>Clock</h2><span class="badge" id="timeSource">Waiting for device</span></div>
+      <div class="clock-grid">
+        <div><div class="clock-label">UTC</div><div id="clockUtc">--:--:--.-</div><div id="clockDate">Waiting for valid device time</div></div>
+        <div><div class="clock-label">Local time · receiver location</div><div id="clockLocal">--:--:--.-</div><div id="clockLocalDate">Waiting for a valid GNSS position</div></div>
+      </div>
+      <p class="time-note" id="timezoneNote">Timezone estimated from GNSS position; daylight saving is applied automatically.</p>
+    </div>
     <!-- HERO METRICS -->
     <div class="hero">
       <div class="metric" id="m_state">
@@ -544,6 +554,7 @@
   </footer>
 </div>
 
+<script src="/timezone.js?v=11.8.0"></script>
 <script>
 "use strict";
 
@@ -989,17 +1000,61 @@ $("settingsTab").addEventListener("click", () => { location.href = "/settings"; 
 if (typeof location !== "undefined") showPanel(location.hash === "#system");
 const SAT_COLORS = {GPS:"#4ec9b0",GLONASS:"#ffb86c",Galileo:"#7aa2f7",BeiDou:"#bd93f9",Combined:"#8be9fd",Other:"#f1c40f"};
 let clockAnchorMs = null, clockAnchorAt = 0;
+let localTimezone = null, localFormatter = null, timezonePosition = null;
+let timezonePositionFresh = false, timezoneError = null;
+function updateTimezone(d) {
+  const n = d.navigation || {};
+  timezonePositionFresh = Boolean(d.gnss_fix && n.fix_quality > 0 &&
+    Number.isFinite(n.gga_age_ms) && n.gga_age_ms >= 0 && n.gga_age_ms <= 2500 &&
+    Number.isFinite(n.latitude) && Math.abs(n.latitude) <= 90 &&
+    Number.isFinite(n.longitude) && Math.abs(n.longitude) <= 180);
+  if (!timezonePositionFresh) return; // Keep the last location during reference loss.
+  const key = n.latitude + "," + n.longitude;
+  if (key === timezonePosition && localFormatter) return;
+  try {
+    const zone = tzlookup(n.latitude, n.longitude);
+    const formatter = new Intl.DateTimeFormat("en-GB-u-ca-iso8601-nu-latn", {
+      timeZone:zone, year:"numeric", month:"2-digit", day:"2-digit",
+      hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23"
+    });
+    localTimezone = zone;
+    localFormatter = formatter;
+    timezonePosition = key;
+    timezoneError = null;
+  } catch (error) {
+    localTimezone = localFormatter = timezonePosition = null;
+    timezoneError = "Timezone lookup unavailable";
+  }
+}
+function tickLocalClock(utcMs, fraction) {
+  setText("clockLocal", "--:--:--.-");
+  setText("clockLocalDate", timezoneError || (localTimezone ? localTimezone : "Waiting for a valid GNSS position"));
+  setText("timezoneNote", localTimezone
+    ? "Timezone estimated from " + (timezonePositionFresh ? "GNSS position" : "last known GNSS position") + "; daylight saving is applied automatically."
+    : "Timezone estimated from GNSS position; daylight saving is applied automatically.");
+  if (utcMs === null || !localFormatter) return;
+  const parts = Object.fromEntries(localFormatter.formatToParts(new Date(utcMs)).map(p => [p.type,p.value]));
+  const localAsUtc = Date.UTC(+parts.year,+parts.month-1,+parts.day,+parts.hour,+parts.minute,+parts.second);
+  const offset = Math.round((localAsUtc - Math.floor(utcMs/1000)*1000)/60000);
+  const pad = n => String(n).padStart(2,"0");
+  const offsetText = "UTC" + (offset >= 0 ? "+" : "-") + pad(Math.floor(Math.abs(offset)/60)) + ":" + pad(Math.abs(offset)%60);
+  setText("clockLocal", parts.hour + ":" + parts.minute + ":" + parts.second + "." + fraction);
+  setText("clockLocalDate", parts.year + "-" + parts.month + "-" + parts.day + " · " + localTimezone + " · " + offsetText);
+}
 function tickClock() {
   const elapsed = performance.now() - clockAnchorAt;
   if (clockAnchorMs === null || elapsed > 15000) {
     setText("clockUtc", "--:--:--.-");
     setText("clockDate", "Waiting for valid device time");
     setText("timeSource", "Clock unavailable / stale");
+    tickLocalClock(null);
     return;
   }
-  const stamp = new Date(clockAnchorMs + elapsed).toISOString();
+  const utcMs = clockAnchorMs + elapsed;
+  const stamp = new Date(utcMs).toISOString();
   setText("clockUtc", stamp.slice(11,21));
   setText("clockDate", stamp.slice(0,10) + " · UTC");
+  tickLocalClock(utcMs, stamp[20]);
 }
 setInterval(tickClock, 50);
 function signalStrengthClass(cn0) {
@@ -1037,6 +1092,7 @@ function renderReference(d, latencyMs = 0) {
   clockAnchorMs = Number.isFinite(d.clock_utc_ms) && d.clock_utc_ms > 1577836800000
     ? d.clock_utc_ms + latencyMs : null;
   clockAnchorAt = performance.now();
+  updateTimezone(d);
   setText("timeSource", "Device hardware clock · " + (d.servo_state || "awaiting status"));
   tickClock();
   const valid = d.gnss_fix && d.gnss_epoch > 1577836800;

@@ -3,7 +3,11 @@ import sys
 
 Import("env")
 
-sys.path.insert(0, str(Path(env.subst("$PROJECT_DIR")) / "scripts" / "http_hardening"))
+project_dir = Path(env.subst("$PROJECT_DIR"))
+hardening_dir = project_dir / "scripts" / "http_hardening"
+if not hardening_dir.is_dir():
+    hardening_dir = project_dir / "src" / "NTP_RDATE" / "scripts" / "http_hardening"
+sys.path.insert(0, str(hardening_dir))
 from patch_webserver import generate
 
 arch = "esp32" if env.subst("$PIOPLATFORM") == "espressif32" else "esp8266"

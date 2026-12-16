@@ -4,7 +4,7 @@
  * TAU1201 timing-mode configurator for the ESP32-P4 PTP Grandmaster.
  *
  * Applies a sequence of CFG-* messages to the TAU1201 over UART_NUM_1 every
- * boot, in RAM only (no CFG-CFG save). Module reverts to factory default on
+ * boot and after detected receiver resets, in RAM only (no CFG-CFG save). Module reverts to factory default on
  * power-down by design.
  *
  * Protocol per ALLYSTAR GNSS Receiver Protocol Specification V2.3:
@@ -25,7 +25,8 @@
  * stream-buffer pump driven by gnss_task; the timing task itself only writes
  * to UART (TX is mutex-protected). When the sequence terminates (success or
  * failure), initialization_sequence_done flips to true and feed_data() becomes
- * a cheap early-out.
+ * a cheap early-out until reconfiguration. The persistent task owns every
+ * sequence; validated NMEA cadence monitoring stays active in gnss_task.
  */
 
 #ifndef ALLYSTAR_TIMING_H
@@ -71,10 +72,35 @@ typedef void (*allystar_timing_error_cb_t)(const char *failed_step_name);
 void initialize_allystar_timing_service(allystar_timing_error_cb_t error_callback);
 
 /**
- * Fork UART RX bytes into the timing module. Cheap no-op once the sequence
- * has finished. Call from gnss_task immediately after uart_read_bytes().
+ * Fork UART RX bytes into the timing module. Cheap no-op while the sequence
+ * is idle. Call from gnss_task immediately after uart_read_bytes().
  */
 void allystar_timing_feed_data(const uint8_t *buffer, size_t length);
+
+/* GNSS RX task: call for every checksum-valid NMEA sentence, regardless of
+ * fix validity. Detects loss of the configured fractional-time cadence. */
+void allystar_timing_observe_nmea(const char *line, int64_t rx_us);
+
+typedef enum {
+    ALLYSTAR_SURVEY_CONFIGURING, ALLYSTAR_SURVEY_WAIT_FIX,
+    ALLYSTAR_SURVEY_MONITORING, ALLYSTAR_SURVEY_MONITOR_COMPLETE,
+    ALLYSTAR_SURVEY_ERROR
+} allystar_survey_phase_t;
+typedef struct {
+    allystar_survey_phase_t phase;
+    int64_t started_us, finished_us, accuracy_us;
+    uint32_t hacc_mm;
+} allystar_survey_status_t;
+/* Cached monitoring state only; no UART access or receiver polling. */
+allystar_survey_status_t allystar_timing_survey_status(void);
+typedef struct {
+    int state; /* 0 unknown, 1 OK, 2 open circuit, 3 short circuit */
+    int64_t report_us;
+    int txt_config; /* 0 pending, 1 acknowledged, -1 failed */
+    uint32_t txt_received;
+    char last_txt[81];
+} allystar_antenna_status_t;
+allystar_antenna_status_t allystar_timing_antenna_status(void);
 
 #ifdef __cplusplus
 }

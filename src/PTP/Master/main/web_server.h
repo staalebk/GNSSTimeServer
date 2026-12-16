@@ -118,6 +118,7 @@ static size_t web_append(char *buf, size_t cap, size_t off, const char *fmt, ...
  * directly because this header is included from main.c (single TU). */
 
 static const char *WEB_TAG = "WEB";
+#include "web_history.h"
 
 /* ----------------------------------------------------------------------------
  *  GET /  --  serves the embedded HTML page
@@ -127,6 +128,16 @@ static esp_err_t root_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
     return httpd_resp_send(req, STATUS_PAGE_HTML, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t timezone_script_handler(httpd_req_t *req)
+{
+    extern const uint8_t timezone_start[] asm("_binary_timezone_lookup_gzip_start");
+    extern const uint8_t timezone_end[] asm("_binary_timezone_lookup_gzip_end");
+    httpd_resp_set_type(req, "application/javascript; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400");
+    return httpd_resp_send(req, (const char *)timezone_start, timezone_end - timezone_start);
 }
 
 /* ----------------------------------------------------------------------------
@@ -175,14 +186,17 @@ static size_t web_append_bmca(char *buf, size_t cap, size_t off,
                               bool i_am_master, int64_t uptime_ms,
                               const bmca_view_t *v)
 {
-    off = web_append(buf, cap, off, "\"bmca\":{");
+    off = web_append(buf, cap, off, "\"bmca\":{\"announce_timeout_s\":%u,", g_announce_timeout_sec);
 
     /* local: MASTER reads the packed dataset last placed on the wire;
      * PASSIVE reads the seqlock snapshot (refreshed on every accepted
      * Announce via bmca_update -> build_local_dataset in ptp_rx_task). */
     if (i_am_master)
     {
+        portENTER_CRITICAL(&g_local_ds_lock);
         uint32_t packed = atomic_load(&g_local_ds_packed);
+        uint16_t variance = g_local_ds_variance;
+        portEXIT_CRITICAL(&g_local_ds_lock);
         if (packed == 0)
         {
             off = web_append(buf, cap, off, "\"local\":null,");
@@ -191,9 +205,9 @@ static size_t web_append_bmca(char *buf, size_t cap, size_t off,
         {
             off = web_append(buf, cap, off,
                 "\"local\":{\"priority1\":%u,\"clock_class\":%u,\"accuracy\":%u,"
-                "\"variance\":65535,\"priority2\":%u},",
+                "\"variance\":%u,\"priority2\":%u},",
                 (unsigned)((packed >> 16) & 0xFF), (unsigned)(packed & 0xFF),
-                (unsigned)((packed >> 8) & 0xFF), (unsigned)((packed >> 24) & 0xFF));
+                (unsigned)((packed >> 8) & 0xFF), (unsigned)variance, (unsigned)((packed >> 24) & 0xFF));
         }
     }
     else if (v->local_valid)
@@ -439,9 +453,8 @@ static esp_err_t status_handler(httpd_req_t *req)
     }
 
     /* ---------- build JSON ---------- */
-    /* config (~0.7 KB) + bmca (up to ~1.8 KB with 8 events) push the worst
-     * case well past the old 8 KB. */
-    const size_t BUF_SZ = 12288;
+    /* Bounded scalars, BMCA history, tasks, signal bands and satellites. */
+    const size_t BUF_SZ = 65536;
     char *buf = (char *)malloc(BUF_SZ);
     if (!buf)
     {
@@ -451,17 +464,10 @@ static esp_err_t status_handler(httpd_req_t *req)
     }
     size_t off = 0;
 
-    /* ELF SHA256: app_desc holds a 32-byte binary; we want the first 9 hex
-     * chars (matches what the front-end displays). */
-    char sha_str[20] = {0};
-    if (app)
-    {
-        snprintf(sha_str, sizeof(sha_str),
-                 "%02x%02x%02x%02x%02x",
-                 app->app_elf_sha256[0], app->app_elf_sha256[1],
-                 app->app_elf_sha256[2], app->app_elf_sha256[3],
-                 app->app_elf_sha256[4]);
-    }
+    char sha_str[65] = {0};
+    const esp_app_desc_t *firmware = esp_app_get_description();
+    for (size_t i = 0; i < 32; i++)
+        snprintf(sha_str + i * 2, 3, "%02x", firmware->app_elf_sha256[i]);
 
     /* Compile date+time string */
     char compile_str[40] = {0};
@@ -625,6 +631,37 @@ static esp_err_t status_handler(httpd_req_t *req)
 
     off = web_append(buf, BUF_SZ, off, "%s,", g_config_json);
 
+
+    /* Compatibility fields used by the optimized dashboard. */
+    uint32_t announced = atomic_load(&g_announced_quality);
+    char utc_str[12] = "--:--:--", locked_for[32] = "00:00:00";
+    if (gnss_valid && gnss_sec > 1577836800LL) {
+        struct tm utc;
+        gmtime_r(&gnss_sec, &utc);
+        strftime(utc_str, sizeof(utc_str), "%H:%M:%S", &utc);
+    }
+    snprintf(locked_for, sizeof(locked_for), "%02lld:%02lld:%02lld",
+             (long long)(locked_for_s / 3600), (long long)(locked_for_s / 60 % 60),
+             (long long)(locked_for_s % 60));
+    off = web_append(buf, BUF_SZ, off,
+        "\"ptp_udp_ipv4\":%s,\"ptp_domain\":%u,\"announce_sent\":%s,"
+        "\"clock_class\":%u,\"clock_accuracy\":%u,\"utc_time\":\"%s\","
+        "\"locked_for\":\"%s\",\"sync_interval_ms\":%u,\"announce_interval_ms\":%u,"
+        "\"lock_qual_window\":%u,\"slaves_max\":%u,\"reject_reacquire_at\":%u,"
+        "\"holdover_timeout_s\":%u,\"offset_scaled_log_variance\":%u,"
+        "\"estimated_error_ns\":%lu,\"quality_history_minutes\":%lu,"
+        "\"estimated_holdover_60s_ns\":%lu,\"estimated_holdover_1h_ns\":%lu,",
+        g_settings.udp ? "true" : "false", (unsigned)PTP_DOMAIN,
+        announced ? "true" : "false", (unsigned)(announced >> 8 & 0xff),
+        (unsigned)(announced & 0xff), utc_str, locked_for,
+        PTP_SYNC_INTERVAL_MS, PTP_ANNOUNCE_INTERVAL_MS, LOCK_QUAL_WINDOW, SLAVE_TRACK_MAX,
+        REJECT_STREAK_REACQUIRE, HOLDOVER_TIMEOUT_SEC,
+        (unsigned)atomic_load(&g_quality_variance),
+        (unsigned long)atomic_load(&g_quality_error_ns),
+        (unsigned long)atomic_load(&g_quality_history_minutes),
+        (unsigned long)atomic_load(&g_quality_holdover_60s_ns),
+        (unsigned long)atomic_load(&g_quality_holdover_1h_ns));
+
     off = web_append(buf, BUF_SZ, off, "\"tasks\":[");
 
     /* Append task array */
@@ -652,7 +689,125 @@ static esp_err_t status_handler(httpd_req_t *req)
         first = false;
     }
 
-    off = web_append(buf, BUF_SZ, off, "]}");
+    portENTER_CRITICAL(&g_gnss_sig_lock);
+    unsigned sv_used = g_gnss_sv_used;
+    int64_t sig_age = g_gnss_sig_last_update_ms ? now_ms - g_gnss_sig_last_update_ms : -1;
+    int64_t used_age = g_gga_last_update_ms ? now_ms - g_gga_last_update_ms : -1;
+    unsigned sv_view = g_gnss_sv_in_view;
+    gnss_ui_navigation_t nav = g_web_navigation;
+    portEXIT_CRITICAL(&g_gnss_sig_lock);
+    taskENTER_CRITICAL(&g_gnss_spinlock);
+    time_t sky_utc = g_gnss_seconds;
+    int64_t sentence_us = g_gnss_sentence_rx_us;
+    const char *sentence_source = g_gnss_sentence_source;
+    taskEXIT_CRITICAL(&g_gnss_spinlock);
+    bool nav_fresh = nav.gga_ms && now_ms - nav.gga_ms <= 2500;
+    bool dop_fresh = nav.gsa_ms && now_ms - nav.gsa_ms <= 2500;
+    double nav_values[] = {nav_fresh ? nav.latitude : NAN, nav_fresh ? nav.longitude : NAN,
+        nav_fresh ? nav.altitude_m : NAN, dop_fresh ? nav.pdop : NAN,
+        dop_fresh ? nav.hdop : nav_fresh ? nav.hdop_gga : NAN, dop_fresh ? nav.vdop : NAN};
+    char numbers[6][32];
+    for (unsigned i = 0; i < 6; ++i) {
+        if (isfinite(nav_values[i])) snprintf(numbers[i], sizeof(numbers[i]), "%.7f", nav_values[i]);
+        else strcpy(numbers[i], "null");
+    }
+    allystar_survey_status_t survey = allystar_timing_survey_status();
+    static const char *const survey_names[] = {"Configuring", "Waiting for fix", "Surveying",
+                                                "Monitoring complete", "Configuration error"};
+    const char *survey_name = survey.phase <= ALLYSTAR_SURVEY_ERROR ? survey_names[survey.phase] : "Unknown";
+    int64_t survey_now_us = survey.finished_us ? survey.finished_us : esp_timer_get_time();
+    int64_t survey_elapsed = survey.started_us ? (survey_now_us - survey.started_us) / 1000000 : 0;
+    char hacc[32] = "null";
+    if (survey.accuracy_us && survey.hacc_mm != UINT32_MAX)
+        snprintf(hacc, sizeof(hacc), "%.3f", survey.hacc_mm / 1000.0);
+    off = web_append(buf, BUF_SZ, off,
+        "],\"gnss_epoch\":%lld,\"sentence_source\":\"%s\",\"sentence_age_ms\":%lld,"
+        "\"pps_reference_valid\":%s,\"satellites_used\":%u,\"satellites_visible\":%u,"
+        "\"signal_age_ms\":%lld,\"used_age_ms\":%lld,",
+        (long long)sky_utc, sentence_source,
+        (long long)(sentence_us ? (esp_timer_get_time() - sentence_us) / 1000 : -1),
+        g_gnss_pps_valid ? "true" : "false", sv_used, sv_view,
+        (long long)sig_age, (long long)used_age);
+    off = web_append(buf, BUF_SZ, off,
+        "\"navigation\":{\"latitude\":%s,\"longitude\":%s,\"altitude_m\":%s,"
+        "\"pdop\":%s,\"hdop\":%s,\"vdop\":%s,\"fix_quality\":%d,\"fix_type\":%d,"
+        "\"gga_age_ms\":%lld,\"gsa_age_ms\":%lld},"
+        "\"survey\":{\"state\":\"%s\",\"elapsed_s\":%lld,\"duration_s\":%u,"
+        "\"hacc_m\":%s,\"accuracy_age_ms\":%lld}",
+        numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5],
+        nav_fresh ? nav.quality : -1, dop_fresh ? nav.fix_type : -1,
+        (long long)(nav.gga_ms ? now_ms - nav.gga_ms : -1),
+        (long long)(nav.gsa_ms ? now_ms - nav.gsa_ms : -1), survey_name,
+        (long long)survey_elapsed, ALLYSTAR_SURVEY_MAX_SECONDS, hacc,
+        (long long)(survey.accuracy_us ? (esp_timer_get_time() - survey.accuracy_us) / 1000 : -1));
+    allystar_antenna_status_t antenna = allystar_timing_antenna_status();
+    static const char *const antenna_states[] = {"Unknown", "OK", "Open circuit", "Short circuit"};
+    off = web_append(buf, BUF_SZ, off,
+        ",\"antenna\":{\"state\":\"%s\",\"age_ms\":%lld,\"txt_config\":%d,\"txt_received\":%lu,\"last_txt\":\"%s\"},\"gsv_bands\":[",
+        antenna_states[antenna.state >= 0 && antenna.state <= 3 ? antenna.state : 0],
+        (long long)(antenna.report_us ? (esp_timer_get_time() - antenna.report_us) / 1000 : -1),
+        antenna.txt_config, (unsigned long)antenna.txt_received, antenna.last_txt);
+    first = true;
+    static const char *const systems[] = {"GPS", "GLONASS", "Galileo", "BeiDou", "Combined", "Other"};
+    for (int t = 0; t < GSV_TALKER_COUNT; t++) {
+        for (int id = 0; id < 16; id++) {
+            portENTER_CRITICAL(&g_gnss_sig_lock);
+            web_gsv_band_t band = g_web_bands[t][id];
+            portEXIT_CRITICAL(&g_gnss_sig_lock);
+            if (!band.seen_ms) continue;
+            uint32_t messages = 0;
+            uint32_t message_second = (uint32_t)(esp_timer_get_time() / 1000000);
+            for (int bucket = 0; bucket < 10; bucket++)
+                if (message_second - band.message_seconds[bucket] < 10)
+                    messages += band.message_counts[bucket];
+            off = web_append(buf, BUF_SZ, off,
+                "%s{\"system\":\"%s\",\"signal_id\":%d,\"messages\":%lu,\"age_ms\":%lld,"
+                "\"visible\":%u,\"with_signal\":%d,\"cn0_min\":%d,\"cn0_avg\":%d,\"cn0_max\":%d,\"cycle_age_ms\":%lld}",
+                first ? "" : ",", systems[t], id, (unsigned long)messages,
+                (long long)(now_ms > band.seen_ms ? now_ms - band.seen_ms : 0), band.visible, band.count,
+                band.count ? (int)lroundf(band.low) : -1, band.count ? (int)lroundf(band.average) : -1,
+                band.count ? (int)lroundf(band.high) : -1,
+                (long long)(band.completed_ms ? (now_ms > band.completed_ms ? now_ms - band.completed_ms : 0) : -1));
+            first = false;
+        }
+    }
+    off = web_append(buf, BUF_SZ, off, "],\"satellites\":[");
+    first = true;
+    for (int t = 0; t < GSV_TALKER_COUNT; t++) {
+        for (int i = 0; i < GSV_MAX_SVS_PER_TALKER; i++) {
+            portENTER_CRITICAL(&g_gnss_sig_lock);
+            web_satellite_t sat = g_web_sats[t][i];
+            int prn = t < 4 ? gnss_ui_prn(t, sat.prn) : -1;
+            bool usage_known = prn > 0 && !(t == 0 && prn >= 193) &&
+                g_web_used_seen_ms[t] && now_ms - g_web_used_seen_ms[t] <= 2500;
+            bool used_in_fix = usage_known && (g_web_used_prns[t][prn / 8] & (1U << (prn % 8)));
+            portEXIT_CRITICAL(&g_gnss_sig_lock);
+            if (!sat.seen_ms || now_ms - sat.seen_ms > 10000) continue;
+            off = web_append(buf, BUF_SZ, off,
+                "%s{\"system\":\"%s\",\"prn\":%u,\"elevation\":%d,\"azimuth\":%d,\"cn0\":%d,\"used\":%s}",
+                first ? "" : ",", systems[t], (unsigned)sat.prn,
+                sat.elevation, sat.azimuth, sat.cn0,
+                nav_fresh && !sv_used ? "false" : usage_known ? (used_in_fix ? "true" : "false") : "null");
+            first = false;
+        }
+    }
+    /* Reuse the PPS task's PHC/monotonic anchor. No hardware clock access
+     * from HTTP; this extrapolation is only for the browser's millisecond clock. */
+    taskENTER_CRITICAL(&g_servo_spinlock);
+    uint64_t clock_anchor_ns = g_last_pps_phc_ns;
+    int64_t clock_anchor_us = g_servo_sample_us;
+    bool clock_ready = g_phc_stepped;
+    taskEXIT_CRITICAL(&g_servo_spinlock);
+    int64_t clock_age_us = esp_timer_get_time() - clock_anchor_us;
+    int64_t utc_ms = (int64_t)(clock_anchor_ns / 1000000ULL) -
+                     (int64_t)tai_off * 1000 + clock_age_us / 1000;
+    if (clock_ready && clock_anchor_us && clock_age_us >= 0 && clock_age_us <= 5000000LL &&
+        utc_ms > 1577836800000LL)
+        off = web_append(buf, BUF_SZ, off, "],\"clock_utc_ms\":%lld}", (long long)utc_ms);
+    else
+        off = web_append(buf, BUF_SZ, off, "],\"clock_utc_ms\":null}");
+
+
 
     free(tarr);
 
@@ -730,7 +885,7 @@ static esp_err_t bmca_handler(httpd_req_t *req)
  *  POST /api/bmca/priority?p1=N&p2=M  --  runtime priority1/priority2
  *
  *  Same credentials as OTA (ota_check_basic_auth). RAM-only: a reboot
- *  restores PTP_PRIORITY1_DEFAULT/PTP_PRIORITY2_DEFAULT (see g_priority1/
+ *  restores the saved device-settings priorities (see g_priority1/
  *  g_priority2 in main.c) — no NVS write, by design.
  * --------------------------------------------------------------------------- */
 static esp_err_t bmca_priority_handler(httpd_req_t *req)
@@ -884,22 +1039,26 @@ static esp_err_t health_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
     size_t off = 0;
+    char sha_str[65] = {0};
+    const esp_app_desc_t *firmware = esp_app_get_description();
+    for (size_t i = 0; i < 32; i++)
+        snprintf(sha_str + i * 2, 3, "%02x", firmware->app_elf_sha256[i]);
 
     uint32_t rx_hwm = 0;
     double   rx_cpu = -1.0;
 
     off = web_append(buf, BUF_SZ, off,
         "{"
-        "\"uptime_s\":%lld,"
+        "\"elf_sha\":\"%s\",\"uptime_s\":%lld,"
         "\"runtime_stats\":%s,"
         "\"heap\":{\"free\":%u,\"min\":%u,\"lfb\":%u},"
-        "\"sync_jitter\":{\"nominal_us\":1000000,\"window\":%" PRIu32 ",\"count\":%" PRIu32 ","
+        "\"sync_jitter\":{\"nominal_us\":%u,\"window\":%" PRIu32 ",\"count\":%" PRIu32 ","
             "\"last_us\":%lld,\"min_us\":%lld,\"max_us\":%lld,\"mean_us\":%lld,\"p2p_us\":%lld},"
         "\"tasks\":[",
-        (long long)uptime_s,
+        sha_str, (long long)uptime_s,
         have_cpu ? "true" : "false",
         (unsigned)heap_free, (unsigned)heap_min, (unsigned)heap_lfb,
-        sj_win, sj_count,
+        PTP_SYNC_INTERVAL_MS * 1000U, sj_win, sj_count,
         (long long)sj_last, (long long)sj_min, (long long)sj_max, (long long)sj_mean,
         (long long)(sj_win ? (sj_max - sj_min) : 0));
 
@@ -1022,8 +1181,11 @@ static esp_err_t reboot_handler(httpd_req_t *req)
  *
  *  Returns the handle for advanced use, or NULL on failure.
  * --------------------------------------------------------------------------- */
+#include "settings_web.h"
+
 static httpd_handle_t web_server_start(void)
 {
+    history_start();
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
 
@@ -1033,7 +1195,7 @@ static httpd_handle_t web_server_start(void)
     config.server_port      = 80;
     config.ctrl_port        = 32768;        /* default; explicit for clarity */
     config.max_open_sockets = 4;            /* page + a few XHRs */
-    config.max_uri_handlers = 10;           /* OTA routes + /api/bmca + /api/bmca/priority + /api/reboot (9 used) */
+    config.max_uri_handlers = 16;            /* room for OTA routes */
     config.stack_size       = 8192;         /* OTA needs slightly more stack */
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 30;          /* OTA: large uploads can pause */
@@ -1053,6 +1215,18 @@ static httpd_handle_t web_server_start(void)
         return NULL;
     }
 
+    static const httpd_uri_t settings_routes[] = {
+        {.uri="/settings", .method=HTTP_GET, .handler=settings_page_handler},
+        {.uri="/api/settings", .method=HTTP_GET, .handler=settings_get_handler},
+        {.uri="/api/settings", .method=HTTP_POST, .handler=settings_post_handler},
+        {.uri="/api/settings/action", .method=HTTP_POST, .handler=settings_action_handler},
+    };
+    for (unsigned i = 0; i < sizeof(settings_routes)/sizeof(settings_routes[0]); i++)
+        ESP_ERROR_CHECK(httpd_register_uri_handler(server, &settings_routes[i]));
+    static const httpd_uri_t uri_timezone = {
+        .uri = "/timezone.js", .method = HTTP_GET, .handler = timezone_script_handler
+    };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uri_timezone));
     static const httpd_uri_t uri_root = {
         .uri      = "/",
         .method   = HTTP_GET,
@@ -1108,6 +1282,8 @@ static httpd_handle_t web_server_start(void)
         .user_ctx = NULL,
     };
 
+    static const httpd_uri_t uri_history = {.uri = "/api/history", .method = HTTP_GET, .handler = history_handler};
+    httpd_register_uri_handler(server, &uri_history);
     httpd_register_uri_handler(server, &uri_root);
     httpd_register_uri_handler(server, &uri_status);
     httpd_register_uri_handler(server, &uri_health);
